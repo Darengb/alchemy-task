@@ -354,7 +354,7 @@ class DiscoveryIntegration:
     def _mark_scheduled_start(self, stream, execution):
         """A start by the stream's own job: work out why it woke (the same check its pre-run script made) and
         record what this run consumes, so the same slot, request or follow-up never runs twice.
-        Returns 'slot', 'run_now', 'follow_up' or '' (woken with nothing recorded: an ordinary run)."""
+        Returns 'slot', 'run_now', 'follow_up', 'resume' or '' (woken with nothing recorded: an ordinary run)."""
         from .core import precheck
         name = stream['name']
         state = self.rt.ctx.state
@@ -376,7 +376,16 @@ class DiscoveryIntegration:
             if reason:
                 # Any run of the stream researches the queue first, so a pending follow-up is consumed too.
                 records = copy.deepcopy(state.get(FOLLOW_UP_STATE, default={}) or {})
-                if (records.get(name) or {}).pop('pending', None) is not None:
+                record = records.get(name) or {}
+                changed = record.pop('pending', None) is not None
+                if reason == 'resume':
+                    # Count automatic resumes of this stopped run so a run that keeps stopping cannot loop.
+                    earlier = record.get('resume') or {}
+                    count = int(earlier.get('count') or 0) if earlier.get('run_id') == wake.get('run_id') else 0
+                    record['resume'] = {'run_id': wake.get('run_id'), 'count': count + 1, 'at': self.utcnow().isoformat()}
+                    changed = True
+                if changed:
+                    records[name] = record
                     state.set(FOLLOW_UP_STATE, records)
         return reason
 

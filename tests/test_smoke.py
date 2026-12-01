@@ -419,3 +419,67 @@ def test_a_message_the_user_sent_is_never_screened_out_by_its_thread():
     assert screen(own_invite_thread)[0] is False  # without knowing who the user is, the rules still apply
     bare_invite = {"title": "Invitation: Sync", "messages": [{"id": "1", "author": "me@x.com", "text": invite}]}
     assert screen(bare_invite, me)[0] is False  # an invite the user sent has no words of their own
+
+
+def test_a_finished_research_payload_can_be_reviewed_from_the_progress_reply(settings, data_dir, tmp_path):
+    """The parent gets each waiting payload's resource and revision from discovery_research_run itself and can
+    fetch it as the parent even when it also passes the child's token (a stalled live run on Dec 1)."""
+    from alchemy_task import runtime
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    from alchemy_task.discovery_integration import DiscoveryIntegration
+    ctx = FakeCtx({"workspace_root": settings.workspace_root, "timezone": settings.timezone}, data_dir)
+    rt = runtime.Runtime(ctx, settings, data_dir)
+    store = DiscoveryStore(data_dir / "discovery")
+    run = store.init_run(stream="work", business_date="2030-01-01", config={"sources": ["work"], "mode": "production"})
+    item = store.add_candidates(run, [{"title": "Ask", "source_ids": [{"type": "slack", "workspace_id": "T1", "channel_id": "C1",
+                                                                      "thread_root_ts": "171.1", "message_ts": "171.2"}]}])[0]
+    store.freeze_index(run, rubric="Read complete sources.")
+    with store._lock(store._run_lock_name(run)):
+        ledger = store.get_run(run)
+        ledger["origin"] = {"session_id": "parent"}
+        ledger["parent_session"] = "parent"
+        store._save(run, ledger)
+    attempt = store.reserve_attempt(run, item["candidate_id"], owner_session="parent", daily_limit=1000)
+    token = attempt["token"]
+    store.record_start(run, parent_session="parent", child_session="child-" + token, subagent_id="sa-" + token)
+    store.bind_attempt(run, token, {"subagent_id": "sa-" + token}, owner_session="parent")
+    for name in attempt["required_resources"]:
+        rev, cursor = store.resource_info(run, name)["sha256"], None
+        while True:
+            page = store.fetch_resource(run, name, revision=rev, reader=token, cursor=cursor, limit=4000)
+            if not page["has_more"]: break
+            cursor = page["next_cursor"]
+    bundle = json.loads((FIXTURES / "discovery" / "bundle.json").read_text())
+    bundle["candidate_id"] = item["candidate_id"]
+    store.spool_payload(run, token, bundle)
+    store.observe_terminal(run, token, state="SUCCEEDED", receipt={"state": "SUCCEEDED"})
+    runner = DiscoveryIntegration(rt, profile_home=tmp_path / "profile").runner
+    runner.store = store
+    report = runner._report(run, maximum=3, deferred=[], all_deferred=set(), settling=set(), elapsed=0.0)
+    waiting = report["awaiting_payloads"]
+    assert [w["token"] for w in waiting] == [token] and waiting[0]["revision"]
+    page = runner.fetch(run, waiting[0]["resource"], waiting[0]["revision"], token=token, session_id="parent", limit=16384)
+    assert page["content"]
+
+
+def test_a_run_that_stopped_before_its_digest_is_resumed():
+    """A run still marked active an hour after it started stopped early; its stream job wakes to finish it,
+    a bounded number of times, and never while it is younger than that."""
+    import datetime as dt
+    from alchemy_task.core import precheck
+    now = dt.datetime(2030, 1, 1, 23, 30, tzinfo=dt.timezone.utc)
+    def state(since_minutes, resume=None):
+        record = {"active": {"run_id": "r1", "since": (now - dt.timedelta(minutes=since_minutes)).isoformat()}}
+        if resume: record["resume"] = resume
+        data = {"streams": {"work": {"job_id": "j1", "schedule": "0 9 * * *", "timezone": "UTC"}},
+                precheck.SLOT_STATE: {"work": {"done": (now - dt.timedelta(hours=1)).isoformat()}},
+                precheck.FOLLOW_UP_STATE: {"work": record}}
+        return data.get
+    assert precheck.discovery_wake(state(20), "work", now)["wakeAgent"] is False
+    woke = precheck.discovery_wake(state(75), "work", now)
+    assert woke["wakeAgent"] is True and woke["reason"] == "resume"
+    assert precheck.discovery_wake(state(75, {"run_id": "r1", "count": 2}), "work", now)["wakeAgent"] is False
+    assert precheck.discovery_wake(state(75, {"run_id": "older", "count": 2}), "work", now)["wakeAgent"] is True
+    # Someone is finishing it by hand (its saved state changed minutes ago): leave it alone.
+    busy = lambda run_id: now - dt.timedelta(minutes=5)
+    assert precheck.discovery_wake(state(75), "work", now, touched=busy)["wakeAgent"] is False
