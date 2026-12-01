@@ -368,6 +368,8 @@ class DiscoveryRunner:
         return {name for name in ledger['resources'] if name in {'context-bootstrap', 'task_inventory', 'source_config', 'context-rubric', 'source-material'} or name.startswith(('task-body-', 'skill-', 'installed-skill-', 'source-body-'))}
 
     def fetch(self, run_id, resource, revision, *, token=None, binding=None, cursor=None, limit=8192, session_id='', task_id=''):
+        if token and self._is_parent(run_id, session_id):
+            token = None  # the run's parent passing a child's token reads as the parent
         if token:
             attempt = self._envelope(run_id, token, binding, session_id=session_id, task_id=task_id)
             allowed = set(attempt['required_resources']) | set(attempt.get('available_resources', [])) | self._context_names(run_id)
@@ -383,6 +385,13 @@ class DiscoveryRunner:
                 raise UserError('raw transport is internal audit, fetch canonical payload')
             reader = _reader(session_id)
         return self.store.fetch_resource(run_id, resource, revision=revision, reader=reader, cursor=cursor, limit=limit)
+
+    def _is_parent(self, run_id, session_id):
+        try:
+            self._parent(run_id, session_id)
+        except UserError:
+            return False
+        return True
 
     def submit(self, run_id, token, binding, *, payload=None, upload=None, session_id='', task_id=''):
         try:
@@ -958,7 +967,12 @@ class DiscoveryRunner:
         ledger = self.store.get_run(run_id)
         attempts = ledger['attempts'].values()
         live = [a for a in attempts if not a['terminal'] and not a['fenced'] and a['state'] not in {'exhausted', 'rejected_retryable', 'accepted_bundle'}]
-        awaiting = [a['token'] for a in attempts if a['terminal'] and a['terminal']['state'] == 'SUCCEEDED' and a.get('payload') and not a.get('validation_error') and not a['fenced'] and a['state'] == 'terminal_observed']
+        waiting_attempts = [a for a in attempts if a['terminal'] and a['terminal']['state'] == 'SUCCEEDED' and a.get('payload') and not a.get('validation_error') and not a['fenced'] and a['state'] == 'terminal_observed']
+        awaiting = [a['token'] for a in waiting_attempts]
+        # Everything the parent needs to fetch and accept each payload, so it never has to read the (large) full run record.
+        payloads = [{'token': a['token'], 'candidate_id': a['candidate_id'], 'resource': a['payload'].get('resource'),
+                     'revision': a['payload'].get('payload_sha256'), 'payload_sha256': a['payload'].get('payload_sha256'),
+                     'total_bytes': a['payload'].get('total_bytes')} for a in waiting_attempts]
         unknowns = [a['candidate_id'] for a in attempts if a['fenced'] and not a['terminal'] and a['token'] not in settling]
         queued = self._eligible(run_id)
         waiting = [c for c in queued if c not in all_deferred]
@@ -973,7 +987,8 @@ class DiscoveryRunner:
             if unknowns:
                 next_action += ' Unknown launches stay fenced (never relaunched); join reports them pending until explicitly acknowledged as degraded.'
         elif awaiting:
-            next_action = ('Fetch every page of each awaiting_parent payload and call discovery_research_accept for it, '
+            next_action = ('For each entry in awaiting_payloads, call discovery_research_fetch with its resource and revision (no token) '
+                           'until has_more is false, then discovery_research_accept with its token and payload_sha256; '
                            'then call discovery_research_run again with run_id %s. Do not join yet.' % run_id)
         else:
             next_action = ('Research is still running (%d running, %d queued). Call discovery_research_run again with run_id %s; '
@@ -989,7 +1004,7 @@ class DiscoveryRunner:
             if 'research_model' in state['holds']:
                 # Reported in the call that set it, never as complete.
                 return {**self._held_report(run_id, state), 'counts': counts, 'max_logical_slots': maximum,
-                        'awaiting_parent': awaiting, 'unknown_candidates': unknowns, 'queued': queued,
+                        'awaiting_parent': awaiting, 'awaiting_payloads': payloads, 'unknown_candidates': unknowns, 'queued': queued,
                         'budget_deferred': deferred, 'call_seconds': self.policy.call_seconds,
                         'elapsed_seconds': round(elapsed, 3)}
         extra = {}
@@ -997,7 +1012,7 @@ class DiscoveryRunner:
         if unreadable: extra['note'] = ('%d item(s) could not be researched because their saved conversation could not be read; '
                                         'they appear under Needs attention.' % len(unreadable))
         return {'run_id': run_id, 'status': 'complete' if complete else 'running', 'counts': counts, **extra,
-                'next_action': next_action, 'max_logical_slots': maximum, 'awaiting_parent': awaiting,
+                'next_action': next_action, 'max_logical_slots': maximum, 'awaiting_parent': awaiting, 'awaiting_payloads': payloads,
                 'unknown_candidates': unknowns, 'queued': queued, 'budget_deferred': deferred,
                 'call_seconds': self.policy.call_seconds, 'elapsed_seconds': round(elapsed, 3)}
 

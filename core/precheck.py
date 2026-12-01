@@ -129,6 +129,9 @@ SLOT_LOOKBACK = 12 * 60          # minutes: a slot missed for longer than this w
 RUN_REQUEST_TTL = 45 * 60        # seconds a "run now" request stays valid
 FOLLOW_UP_TTL = 20 * 3600        # seconds a pending follow-up stays valid
 ACTIVE_STALE = 6 * 3600          # seconds after which an unfinished run no longer blocks a follow-up
+RESUME_AFTER = 60 * 60           # seconds after its last start that a run still open (it stopped before its digest) is resumed
+MAX_RESUMES = 2                  # automatic resumes per stopped run
+RESUME_QUIET = 20 * 60           # seconds a stopped run's saved state must be untouched before it is resumed
 
 
 def _cron_field(spec: str, value: int, low: int, high: int) -> bool:
@@ -203,7 +206,7 @@ def _when(value: Any) -> Any:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
-def discovery_wake(get: Any, name: str, now: Any = None) -> dict[str, Any]:
+def discovery_wake(get: Any, name: str, now: Any = None, touched: Any = None) -> dict[str, Any]:
     """Why the stream's job should run now: ``{"wakeAgent": true, "reason": "slot"|"run_now"|"follow_up"}``,
     else ``{"wakeAgent": false}``. ``get(key)`` reads one plugin state key; nothing is written."""
     import datetime as dt
@@ -224,6 +227,18 @@ def discovery_wake(get: Any, name: str, now: Any = None) -> dict[str, Any]:
         busy = active.get("since") and (moment - _when(active["since"])).total_seconds() < ACTIVE_STALE
         if pending.get("at") and not busy and (moment - _when(pending["at"])).total_seconds() <= FOLLOW_UP_TTL:
             return {"wakeAgent": True, "reason": "follow_up", "stream": name}
+        # A run marked active long after it started has stopped before preparing its digest (no follow-up was
+        # recorded because only the digest records one). The host never overlaps a job with itself, so a run
+        # that is really still going just skips this tick. Resume the same run a bounded number of times.
+        if active.get("since") and active.get("run_id"):
+            age = (moment - _when(active["since"])).total_seconds()
+            resumed = record.get("resume") or {}
+            count = int(resumed.get("count") or 0) if resumed.get("run_id") == active["run_id"] else 0
+            # Someone else may be finishing it (a chat resume runs outside this job): leave a run written recently.
+            last = touched(active["run_id"]) if touched else None
+            quiet = last is None or (moment - last).total_seconds() >= RESUME_QUIET
+            if RESUME_AFTER <= age < ACTIVE_STALE and count < MAX_RESUMES and quiet:
+                return {"wakeAgent": True, "reason": "resume", "stream": name, "run_id": active["run_id"]}
     except Exception:  # noqa: BLE001 - a broken check must not wake the model every 30 minutes
         return {"wakeAgent": False}
     return {"wakeAgent": False}
@@ -237,4 +252,10 @@ def discovery_wake_file(data_dir: str, name: str) -> dict[str, Any]:
         return {"wakeAgent": False}
     if not isinstance(data, dict):
         return {"wakeAgent": False}
-    return discovery_wake(data.get, name)
+
+    def touched(run_id: str) -> Any:
+        import datetime as dt
+        run_dir = Path(data_dir) / "discovery" / "runs" / str(run_id)
+        times = [p.stat().st_mtime for p in (run_dir / "ledger.json", run_dir / "supervisor.json") if p.exists()]
+        return dt.datetime.fromtimestamp(max(times), dt.timezone.utc) if times else None
+    return discovery_wake(data.get, name, touched=touched)
