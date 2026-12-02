@@ -62,6 +62,13 @@ export function createMockBackend({ today = nyToday() } = {}) {
       const tasks = db.tasks.filter((t) => { const d = t.scheduled || t.due; return d && d >= from && d <= to && (done || !closed(t)) })
       return { ok: true, today, tasks: tasks.map(row) }
     }],
+    ['GET', /^\/search$/, (q) => {
+      const words = (q.get('q') || '').toLowerCase().split(/\s+/).filter(Boolean)
+      if (!words.length) return { ok: true, count: 0, tasks: [] }
+      const hits = db.tasks.filter((t) => words.every((w) => String(t.title || '').toLowerCase().includes(w)))
+      hits.sort((a, b) => (closed(a) - closed(b)) || String(b.scheduled || b.due || '').localeCompare(String(a.scheduled || a.due || '')))
+      return { ok: true, count: hits.length, tasks: hits.slice(0, 30).map(row) }
+    }],
     ['GET', /^\/overdue$/, () => {
       const tasks = db.tasks.filter((t) => !closed(t) && (t.scheduled || t.due) && (t.scheduled || t.due) < today)
       return { ok: true, today, count: tasks.length, tasks: tasks.map(row) }

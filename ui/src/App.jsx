@@ -10,6 +10,7 @@ import { TaskPanel } from './panel.jsx'
 import { DiscoveryView, SetupPrompt, discoveryBadge } from './discovery.jsx'
 import { singleFlight } from './lib/discovery.js'
 import { SettingsPanel } from './settings.jsx'
+import { TaskSearch } from './search.jsx'
 import { BrandMark, Icon, IconButton, OverlayHost, Spinner, ToastHost, ToastOutlet, cx, useToast } from './ui.jsx'
 
 const NARROW = 720
@@ -37,6 +38,7 @@ function AppInner({ transport, host, initialView, settingsOnly, chat }) {
   const [tab, setTab] = React.useState(initialView === 'discovery' ? 'discovery' : 'tasks')
   const [settingsOpen, setSettingsOpen] = React.useState(initialView === 'settings')
   const [selectedId, setSelectedId] = React.useState(null)
+  const [searchOpen, setSearchOpen] = React.useState(false)
   const [prefsRaw, setPrefsRaw] = usePref('prefs', { view: null, area: '', hideDone: false })
   const prefs = prefsRaw
   const setPrefs = React.useCallback((p) => setPrefsRaw((cur) => ({ ...cur, ...p })), [setPrefsRaw])
@@ -216,16 +218,19 @@ function AppInner({ transport, host, initialView, settingsOnly, chat }) {
     if (settingsOnly) return <SettingsPanel inline narrow={narrow} />
     return (
       <>
-        <nav className="at-appbar">
+        <nav className={cx('at-appbar', searchOpen && 'is-searching')}>
           {narrow ? null : <span className="at-brand"><BrandMark size={20} />Alchemy Task</span>}
+          {narrow && searchOpen ? null : (
           <div className="at-tabs" role="tablist">
             <button type="button" role="tab" aria-selected={tab === 'tasks'} className={cx('at-tab', tab === 'tasks' && 'is-on')} onClick={() => setTab('tasks')}>Tasks</button>
             <button type="button" role="tab" aria-selected={tab === 'discovery'} className={cx('at-tab', tab === 'discovery' && 'is-on')} onClick={() => setTab('discovery')}>
               Discovery{pending ? <span className="at-badge-dot">{pending}</span> : null}
             </button>
-          </div>
-          <span className="at-flex" />
+          </div>)}
+          {narrow && searchOpen ? null : <span className="at-flex" />}
           {busy ? <Spinner size={12} /> : null}
+          <TaskSearch api={api} today={ctx.today} open={searchOpen} onOpenChange={(v) => { if (v) setSelectedId(null); setSearchOpen(v) }} narrow={narrow}
+                      onPick={(id) => { setSettingsOpen(false); setSelectedId(id) }} />
           <IconButton icon="gear" label="Settings" className={cx(settingsOpen && 'is-on')} onClick={() => { setSelectedId(null); setSettingsOpen((v) => !v) }} />
         </nav>
         <div className={cx('at-main', selectedId && !narrow && 'has-panel', settingsOpen && !narrow && 'has-panel')}>

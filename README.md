@@ -28,7 +28,7 @@ Less mental load. Fewer interruptions. Hermes flies, and you get on with your ev
 
 Alchemy Task uses your accounts through your Hermes agent. Getting a source working takes two steps, and only the second happens in this plugin:
 
-1. **Connect the source to your agent (in Hermes, before you start).** Gmail, Slack, Shopify, Teams and other tools reach your agent through Hermes: connectors, MCP servers, API keys or logged-in browser profiles. **Alchemy Task does not do this step.** It is a prerequisite.
+1. **Connect the source to your agent (in Hermes, before you start).** Gmail, Slack, Shopify, Teams and other tools reach your agent through Hermes: connectors, MCP servers, API keys or logged-in browser profiles. **Alchemy Task does not do this step.** It is a prerequisite. If a source has no usable connector (for example you read it with your own script or API calls), discovery setup recommends building a small read-only MCP server for it and offers to write it with you in chat.
 2. **Connect it to Alchemy Task (in this plugin).** During setup you choose which of your agent's sources discovery may read. Research automatically uses whatever your agent can already reach.
 
 Because of this, Alchemy Task works with most tools your agent already uses. When a task needs a source your agent cannot reach yet, research says so in the task's access plan and explains how to connect it to your agent in Hermes.
