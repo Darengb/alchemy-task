@@ -215,32 +215,71 @@ def discovery_wake(get: Any, name: str, now: Any = None, touched: Any = None) ->
         stream = (get("streams") or {}).get(name) or {}
         if not stream.get("job_id"):
             return {"wakeAgent": False}
+    except Exception:  # noqa: BLE001 - a broken check must not wake the model every 30 minutes
+        return {"wakeAgent": False}
+
+    def done_before(slot: Any) -> bool:
+        # An unreadable 'done' counts as missing, so the slot still fires.
+        try:
+            done = ((get(SLOT_STATE) or {}).get(name) or {}).get("done")
+            return bool(done) and slot <= _when(done)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def slot_reason() -> Any:
         slot = latest_slot(stream.get("schedule") or "", stream.get("timezone") or "UTC", moment)
-        done = ((get(SLOT_STATE) or {}).get(name) or {}).get("done")
-        if slot is not None and (not done or slot > _when(done)):
+        if slot is not None and not done_before(slot):
             return {"wakeAgent": True, "reason": "slot", "stream": name, "slot": slot.isoformat()}
+        return None
+
+    def run_now_reason() -> Any:
         request = (get(RUN_REQUEST_STATE) or {}).get(name) or {}
         if request.get("at") and 0 <= (moment - _when(request["at"])).total_seconds() <= RUN_REQUEST_TTL:
             return {"wakeAgent": True, "reason": "run_now", "stream": name}
-        record = (get(FOLLOW_UP_STATE) or {}).get(name) or {}
-        pending, active = record.get("pending") or {}, record.get("active") or {}
-        busy = active.get("since") and (moment - _when(active["since"])).total_seconds() < ACTIVE_STALE
-        if pending.get("at") and not busy and (moment - _when(pending["at"])).total_seconds() <= FOLLOW_UP_TTL:
+        return None
+
+    def record() -> dict[str, Any]:
+        value = (get(FOLLOW_UP_STATE) or {}).get(name) or {}
+        return value if isinstance(value, dict) else {}
+
+    def busy(active: dict[str, Any]) -> bool:
+        try:
+            return bool(active.get("since")) and (moment - _when(active["since"])).total_seconds() < ACTIVE_STALE
+        except Exception:  # noqa: BLE001 - an unreadable start time does not block a follow-up
+            return False
+
+    def follow_up_reason() -> Any:
+        rec = record()
+        pending, active = rec.get("pending") or {}, rec.get("active") or {}
+        if pending.get("at") and not busy(active) and (moment - _when(pending["at"])).total_seconds() <= FOLLOW_UP_TTL:
             return {"wakeAgent": True, "reason": "follow_up", "stream": name}
+        return None
+
+    def resume_reason() -> Any:
         # A run marked active long after it started has stopped before preparing its digest (no follow-up was
         # recorded because only the digest records one). The host never overlaps a job with itself, so a run
         # that is really still going just skips this tick. Resume the same run a bounded number of times.
+        rec = record()
+        active = rec.get("active") or {}
         if active.get("since") and active.get("run_id"):
             age = (moment - _when(active["since"])).total_seconds()
-            resumed = record.get("resume") or {}
+            resumed = rec.get("resume") or {}
             count = int(resumed.get("count") or 0) if resumed.get("run_id") == active["run_id"] else 0
             # Someone else may be finishing it (a chat resume runs outside this job): leave a run written recently.
             last = touched(active["run_id"]) if touched else None
             quiet = last is None or (moment - last).total_seconds() >= RESUME_QUIET
             if RESUME_AFTER <= age < ACTIVE_STALE and count < MAX_RESUMES and quiet:
                 return {"wakeAgent": True, "reason": "resume", "stream": name, "run_id": active["run_id"]}
-    except Exception:  # noqa: BLE001 - a broken check must not wake the model every 30 minutes
-        return {"wakeAgent": False}
+        return None
+
+    # Each reason is checked on its own: one malformed value never disables the others.
+    for check in (slot_reason, run_now_reason, follow_up_reason, resume_reason):
+        try:
+            found = check()
+        except Exception:  # noqa: BLE001 - a broken check must not wake the model every 30 minutes
+            continue
+        if found:
+            return found
     return {"wakeAgent": False}
 
 

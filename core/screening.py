@@ -232,7 +232,10 @@ def record_screened(store, stream: str, source_key: str, screened: list[tuple[di
     state = persist([item for item, _ in screened])
     out = []
     for item, reason in screened:
-        ids = sorted(set(canonical_source_id(s) for s in item['source_ids']))
+        try:
+            ids = sorted(set(canonical_source_id(s) for s in item['source_ids']))
+        except Exception:  # noqa: BLE001 - an unusable item was skipped by persist and is named there
+            continue
         # The backlog keys versions itself; the newest entry for this thread is the one just saved.
         thread = [x for x in state['backlog'] if sorted(set(x['source_ids'])) == ids]
         entry = thread[-1] if thread else None

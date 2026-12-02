@@ -36,6 +36,9 @@ def failure_queued(failure):
     return _attention.classify(failure)['group'] == _attention.MOVED
 
 
+# Plain words for an item whose proposal could not be prepared; its research stays saved in the run.
+LISTING_FAILED = 'could not be listed; its research is saved'
+
 WRITTEN_STATES = {'local_verified', 'git_pending', 'phone_pending', 'complete'}
 
 
@@ -276,7 +279,10 @@ def render_digest(run, *, stream, day, numbered, already, failures, coverage, ou
 
 def _link_keys(url):
     """(conversation key, message key) for a source link; provider-neutral fallback is the bare URL."""
-    parts = urlsplit(str(url).strip())
+    try:
+        parts = urlsplit(str(url).strip())
+    except ValueError:
+        return None, None  # a malformed link is skipped; the item's other sources still count
     host = parts.netloc.lower()
     if host == 'mail.google.com':
         ident = parts.fragment.rstrip('/').rsplit('/', 1)[-1]
@@ -330,10 +336,14 @@ def _earlier_match(data, run, raw, keys, messages, day, split_keys):
     completed ones suppress unless the decisive source shows a newer message."""
     best = None
     for pid, record in data['proposals'].items():
-        b = record['binding']
-        if b.get('run_id') == run or b.get('relist'): continue  # a relisting test stream never hides others' items
-        if record.get('state') == 'pending' and b.get('expires', '') < day: continue
-        old_keys, old_messages = decisive_sources(b)
+        try:
+            b = record['binding']
+            if b.get('run_id') == run or b.get('relist'): continue  # a relisting test stream never hides others' items
+            if record.get('state') == 'pending' and b.get('expires', '') < day: continue
+            old_keys, old_messages = decisive_sources(b)
+            b['ref'], b['day'], b['number'], b['title']  # an earlier binding missing these cannot be pointed to
+        except (KeyError, TypeError, AttributeError, ValueError):
+            continue  # one unreadable earlier proposal never hides or blocks this run's items
         shared = keys & old_keys
         if not shared: continue
         if (shared & split_keys or shared & set(data.get('split_sources', ()))) and b.get('unit_id') != raw.get('unit_id'): continue
@@ -368,54 +378,67 @@ class DiscoveryDigest:
             items = [self._with_subtasks(run, raw) for raw in items]
             # Several units from one decisive source are separate asks: only their own unit repeats them.
             counts = {}
+            listing_failures = []
             for raw in items:
-                for k in decisive_sources(raw)[0]: counts.setdefault(k, set()).add(raw.get('unit_id'))
+                try:
+                    for k in decisive_sources(raw)[0]: counts.setdefault(k, set()).add(raw.get('unit_id'))
+                except (KeyError, TypeError, AttributeError, ValueError):
+                    continue  # the item is reported by the listing loop below
             split_keys = {k for k, units in counts.items() if len(units) > 1}
             if split_keys: data['split_sources'] = sorted(set(data.get('split_sources', [])) | split_keys)
             for raw in items:
-                if raw['kind'] not in {'new', 'semantic', 'selection'}:
-                    raise UserError('only new or update proposals are numbered')
-                if already_current(raw):
-                    # Research says the matched task already records this work: listed once,
-                    # unnumbered, with no proposal record to approve.
-                    already.append({'unit_id': raw['unit_id'], 'title': raw['title'], 'targets': raw.get('targets', [])})
-                    continue
-                binding = [raw['unit_id'], raw['research_revision']]
-                if review_namespace: binding.append(review_namespace)
-                identity = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
-                # Same accepted action/revision is not relisted in another stream.
-                if identity in data['seen'] and not relist:
-                    continue
-                keys, messages = decisive_sources(raw)
-                # A new run over the same source does not renumber an open or resolved proposal.
-                # Review reruns (review_namespace) relist on purpose.
-                earlier = None if review_namespace or relist else _earlier_match(data, run, raw, keys, messages, day, split_keys)
-                if earlier:
-                    pid, b, state = earlier
-                    repeats.append({'unit_id': raw['unit_id'], 'research_revision': raw['research_revision'], 'title': raw['title'],
-                                    'earlier_proposal_id': pid, 'earlier_ref': b['ref'], 'earlier_day': b['day'], 'earlier_state': state})
-                    if state == 'pending' and pid not in {o['proposal_id'] for o in still_open}:
-                        still_open.append({'proposal_id': pid, 'ref': b['ref'], 'day': b['day'], 'title': b['title']})
-                    if state == 'pending' and pid not in {a['earlier_proposal_id'] for a in also}:
-                        # The earlier proposal stays the place to reply; this run's new step is listed compactly.
-                        step = digest_field(raw, 'digest_next_action')
-                        known = {' '.join(str(x).split()).casefold() for x in b.get('subtasks') or []}
-                        fresh = [x for x in raw.get('subtasks') or [] if ' '.join(str(x).split()).casefold() not in known]
-                        if step and step == digest_field(b, 'digest_next_action'): step = ''
-                        if step or fresh:
-                            also.append({'earlier_proposal_id': pid, 'earlier_ref': b['ref'], 'next_action': step, 'new_subtasks': fresh})
+                # One item that cannot be listed never stops the digest: it goes under Needs attention.
+                snapshot = ({k: dict(data[k]) for k in ('numbers', 'proposals', 'seen')}, len(numbered), len(already), len(still_open), len(repeats), len(also))
+                try:
+                    if raw['kind'] not in {'new', 'semantic', 'selection'}:
+                        raise UserError('only new or update proposals are numbered')
+                    if already_current(raw):
+                        # Research says the matched task already records this work: listed once,
+                        # unnumbered, with no proposal record to approve.
+                        already.append({'unit_id': raw['unit_id'], 'title': raw['title'], 'targets': raw.get('targets', [])})
+                        continue
+                    binding = [raw['unit_id'], raw['research_revision']]
+                    if review_namespace: binding.append(review_namespace)
+                    identity = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+                    # Same accepted action/revision is not relisted in another stream.
+                    if identity in data['seen'] and not relist:
+                        continue
+                    keys, messages = decisive_sources(raw)
+                    # A new run over the same source does not renumber an open or resolved proposal.
+                    # Review reruns (review_namespace) relist on purpose.
+                    earlier = None if review_namespace or relist else _earlier_match(data, run, raw, keys, messages, day, split_keys)
+                    if earlier:
+                        pid, b, state = earlier
+                        repeats.append({'unit_id': raw['unit_id'], 'research_revision': raw['research_revision'], 'title': raw['title'],
+                                        'earlier_proposal_id': pid, 'earlier_ref': b['ref'], 'earlier_day': b['day'], 'earlier_state': state})
+                        if state == 'pending' and pid not in {o['proposal_id'] for o in still_open}:
+                            still_open.append({'proposal_id': pid, 'ref': b['ref'], 'day': b['day'], 'title': b['title']})
+                        if state == 'pending' and pid not in {a['earlier_proposal_id'] for a in also}:
+                            # The earlier proposal stays the place to reply; this run's new step is listed compactly.
+                            step = digest_field(raw, 'digest_next_action')
+                            known = {' '.join(str(x).split()).casefold() for x in b.get('subtasks') or []}
+                            fresh = [x for x in raw.get('subtasks') or [] if ' '.join(str(x).split()).casefold() not in known]
+                            if step and step == digest_field(b, 'digest_next_action'): step = ''
+                            if step or fresh:
+                                also.append({'earlier_proposal_id': pid, 'earlier_ref': b['ref'], 'next_action': step, 'new_subtasks': fresh})
+                        data['seen'][identity] = pid
+                        continue
+                    num = data['numbers'].get(key, 0) + 1
+                    data['numbers'][key] = num
+                    pid = 'p_' + hashlib.sha256((run + ':' + identity).encode()).hexdigest()[:24]
+                    item = {**raw, 'proposal_id': pid, 'run_id': run, 'stream': stream, 'day': day, 'number': num,
+                            'ref': label + str(num), 'origin': origin,
+                            'expires': (dt.date.fromisoformat(day) + dt.timedelta(days=7)).isoformat()}
+                    if relist: item['relist'] = True
+                    numbered.append(item)
+                    data['proposals'][pid] = {'binding': item, 'state': 'pending'}
                     data['seen'][identity] = pid
-                    continue
-                num = data['numbers'].get(key, 0) + 1
-                data['numbers'][key] = num
-                pid = 'p_' + hashlib.sha256((run + ':' + identity).encode()).hexdigest()[:24]
-                item = {**raw, 'proposal_id': pid, 'run_id': run, 'stream': stream, 'day': day, 'number': num,
-                        'ref': label + str(num), 'origin': origin,
-                        'expires': (dt.date.fromisoformat(day) + dt.timedelta(days=7)).isoformat()}
-                if relist: item['relist'] = True
-                numbered.append(item)
-                data['proposals'][pid] = {'binding': item, 'state': 'pending'}
-                data['seen'][identity] = pid
+                except (UserError, KeyError, TypeError, AttributeError, ValueError):
+                    data.update(snapshot[0])
+                    del numbered[snapshot[1]:], already[snapshot[2]:], still_open[snapshot[3]:], repeats[snapshot[4]:], also[snapshot[5]:]
+                    title = raw.get('title') if isinstance(raw, dict) else ''
+                    listing_failures.append({'unit_id': raw.get('unit_id') if isinstance(raw, dict) else None,
+                                             'title': str(title or 'Research follow-up'), 'reason': LISTING_FAILED})
             # One 'also mentioned' line per source item, under its first numbered proposal.
             shown_parents = set()
             for item in numbered:
@@ -425,7 +448,7 @@ class DiscoveryDigest:
                     shown_parents.add(parent)
                     item['not_proposed_line'] = str(extra['line'])[:600]
                     data['proposals'][item['proposal_id']]['binding'] = item
-            failures, coverage, deferred, blocked = failures or [], coverage or [], deferred or [], blocked or []
+            failures, coverage, deferred, blocked = (failures or []) + listing_failures, coverage or [], deferred or [], blocked or []
             text = render_digest(run, stream=stream, day=day, numbered=numbered, already=already, failures=failures,
                                  coverage=coverage, outcomes=outcomes or [], deferred=deferred, blocked=blocked,
                                  queued_count=queued_count, follow_up_started=follow_up_started, still_open=still_open,
@@ -443,7 +466,7 @@ class DiscoveryDigest:
 
     def _with_subtasks(self, run, raw):
         """The proposal with its research subtasks; older decision records do not copy them."""
-        if 'subtasks' in raw or not raw.get('unit_id'): return raw
+        if not isinstance(raw, dict) or 'subtasks' in raw or not raw.get('unit_id'): return raw
         try:
             research = self.store.research_for(raw.get('run_id') or run, raw['unit_id'])
         except (UserError, OSError, ValueError, KeyError, TypeError):

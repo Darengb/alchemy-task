@@ -32,6 +32,25 @@ from .core import run_summaries as _summaries
 from .core import task_index
 
 
+def _pick_or_none(value, path):
+    """An optional item field: missing reads as None, so one sparse item keeps its other fields."""
+    try:
+        return _pick(value, path)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _fallback_title(mapped, item):
+    """A short title for a reader item without one: the first line of its text, else 'Untitled message'."""
+    for source in (mapped, item if isinstance(item, dict) else {}):
+        for key in ('text', 'body', 'snippet', 'content'):
+            value = source.get(key) if isinstance(source, dict) else None
+            if isinstance(value, str) and value.strip():
+                line = ' '.join(value.strip().splitlines()[0].split())
+                return (line[:77] + '...') if len(line) > 80 else line
+    return 'Untitled message'
+
+
 def _pick(value, path):
     if not isinstance(path, str): raise UserError('response mapping path must be text')
     for part in path.split('.') if path else []:
@@ -973,27 +992,40 @@ class DiscoveryIntegration:
             from .core.discovery_identity import canonical_source_id
             items = result.get('items')
             if not isinstance(items, list): raise UserError('reader item mapping requires structured array')
-            normalized = []
-            for item in items:
-                mapped = {k: _pick(item, path) for k, path in binding.get('item_fields', {}).items()}
-                identity = binding.get('item_identity')
-                if identity:
-                    fields = {}
-                    for key, selector in identity.items():
-                        if not isinstance(selector, dict) or len(selector) != 1:
-                            raise UserError('identity selector requires exactly path, config or literal')
-                        kind, value = next(iter(selector.items()))
-                        if kind == 'path': fields[key] = _pick(item, value)
-                        elif kind == 'config' and value in {'account_key', 'source_key'}: fields[key] = config[value]
-                        elif kind == 'literal' and key in {'type', 'object_kind'}: fields[key] = value
-                        else: raise UserError('identity authority must come from actual item or scoped config')
-                    mapped['source_ids'] = [canonical_source_id(fields)]
-                if not mapped.get('source_revision'):
-                    mapped['source_revision'] = content_revision(item)
-                if not mapped.get('title'): raise UserError('reader item lacks mapped title')
-                mapped['reader_item'] = copy.deepcopy(item)
+            identity = binding.get('item_identity')
+            # Selector shape and authority are binding configuration: checked once, strictly.
+            for key, selector in (identity or {}).items():
+                if not isinstance(selector, dict) or len(selector) != 1:
+                    raise UserError('identity selector requires exactly path, config or literal')
+                kind, value = next(iter(selector.items()))
+                if not (kind == 'path' or (kind == 'config' and value in {'account_key', 'source_key'})
+                        or (kind == 'literal' and key in {'type', 'object_kind'})):
+                    raise UserError('identity authority must come from actual item or scoped config')
+            normalized, skipped = [], []
+            for n, item in enumerate(items, 1):
+                # One item whose identity cannot be built is left out and named; the rest of the page is kept.
+                try:
+                    mapped = {k: _pick_or_none(item, path) for k, path in binding.get('item_fields', {}).items()}
+                    if identity:
+                        fields = {}
+                        for key, selector in identity.items():
+                            kind, value = next(iter(selector.items()))
+                            fields[key] = _pick(item, value) if kind == 'path' else config[value] if kind == 'config' else value
+                        mapped['source_ids'] = [canonical_source_id(fields)]
+                    if not mapped.get('source_revision'):
+                        mapped['source_revision'] = content_revision(item)
+                    if not mapped.get('title'):
+                        mapped['title'] = _fallback_title(mapped, item)
+                    mapped['reader_item'] = copy.deepcopy(item)
+                except Exception as exc:  # noqa: BLE001 - fail open per item
+                    reason = ('missing field ' if isinstance(exc, KeyError) else '') + ' '.join(str(exc).split())[:100]
+                    skipped.append('item %d skipped: %s' % (n, reason or type(exc).__name__))
+                    continue
                 normalized.append(mapped)
             result['items'] = normalized
+            if skipped:
+                collection = result.get('collection') if isinstance(result.get('collection'), dict) else {}
+                result['collection'] = {**collection, 'partial': list(collection.get('partial') or []) + skipped}
         result['reader_evidence'] = {'tool': binding['tool'], 'arguments': args, 'response': raw, 'capability': capability}
         proof = content_revision(result['reader_evidence']).split(':')[-1]
         atomic_json(self.store.state_root / 'source-evidence' / (proof + '.json'), result['reader_evidence'])
@@ -1331,6 +1363,22 @@ class DiscoveryIntegration:
             return str(self.store.get_run(run_id).get('created') or '')
         except Exception:  # noqa: BLE001 - a pruned run owns nothing
             return ''
+
+    def _context_task_errors(self, run_id):
+        """Task files the frozen inventory skipped (escaping path, unreadable text), as digest failures."""
+        info = self.store.get_run(run_id)['resources'].get('task_inventory')
+        if not info:
+            return []
+        try:
+            inventory = self.store.read_resource_json(run_id, info['sha256'])
+        except (UserError, OSError, ValueError, KeyError, TypeError):
+            return []
+        out = []
+        for error in inventory.get('errors') or []:
+            path = str((error or {}).get('path') or 'a task file')
+            problem = str((error or {}).get('error') or 'could not be read')
+            out.append({'title': path, 'reason': 'Its task file ' + problem + ', so this run could not see it; every other task was indexed.'})
+        return out
 
     def _with_retry(self, failures, ledger):
         """Mark each failure with whether a later run researches it again (from the source backlog)."""
@@ -1832,6 +1880,13 @@ class DiscoveryIntegration:
         if 'freeze-withheld' in ledger['resources']:
             info = ledger['resources']['freeze-withheld']
             supplement_failures += [{'title': x['title'], 'reason': x['reason']} for x in read_json(self.store.resource_path(run_id, info['sha256']))]
+        if 'index-withheld' in ledger['resources']:
+            info = ledger['resources']['index-withheld']
+            titles = {c['candidate_id']: c['title'] for c in ledger['candidates']}
+            supplement_failures += [{'title': titles.get(x['candidate_id']) or 'A source item',
+                                     'reason': x['reason']} for x in read_json(self.store.resource_path(run_id, info['sha256']))]
+        for skipped in self._context_task_errors(run_id):
+            supplement_failures.append({'title': skipped['title'], 'reason': skipped['reason']})
         stream = self._stream(ledger['config'].get('stream_name', ledger['stream']))
         # The delivery owner is frozen with the digest so a later stream removal keeps the run's real delivery state.
         origin = {**ledger['origin'], 'session_id': ledger['origin'].get('stream_origin_session', ledger['origin']['session_id']),
@@ -1928,71 +1983,157 @@ class DiscoveryIntegration:
         days = None if exact is not None or transcript_runs is None else {data['digests'][r]['stream']: data['digests'][r]['day'] for r in transcript_runs}
         def resolve(ref):
             return self.digest.resolve(str(ref), session_id=session_id, today=today, day=args.get('day', ''), stream=value, runs=exact, days=days)
-        # Resolve the whole reply before the first dismissal or conversion writes anything.
-        resolved = {str(ref): resolve(ref) for ref in refs}
-        return self._decide_resolved(args, resolve=lambda ref: resolved.get(str(ref)) or resolve(ref))
+        # Resolve every ref first; one unknown, ambiguous or expired ref fails only itself.
+        resolved = {}
+        for ref in refs:
+            try:
+                resolved[str(ref)] = resolve(ref)
+            except UserError as exc:
+                resolved[str(ref)] = exc
+        def lookup(ref):
+            hit = resolved.get(str(ref))
+            if hit is None: hit = resolve(ref)
+            if isinstance(hit, Exception): raise hit
+            return hit
+        return self._decide_resolved(args, resolve=lookup)
+
+    @staticmethod
+    def _approval_failure(exc):
+        """One ref's failure in plain words."""
+        if isinstance(exc, tf.ConcurrentEditError):
+            return 'the task changed since the digest (' + str(exc) + '); read the task again and approve again'
+        if isinstance(exc, (UserError, ValueError, OSError)) and str(exc):
+            return str(exc)
+        return 'could not be approved (' + type(exc).__name__ + (': ' + str(exc) if str(exc) else '') + ')'
+
+    def _prepare_approval(self, ref, proposal, edits):
+        """Prepare (or reuse, or revise while still unwritten) one approved proposal's conversion plan."""
+        run_id, unit_id = proposal['run_id'], proposal['unit_id']
+        proposal_state = self.digest._load()['proposals'][proposal['proposal_id']]['state']
+        if proposal_state == 'dismissed':
+            raise UserError('proposal was dismissed; do not prepare or mutate it')
+        if proposal_state == 'complete':
+            return True
+        edit = copy.deepcopy(edits.get(str(ref), {}))
+        if 'title' in edit and (not isinstance(edit['title'], str) or not edit['title'].strip() or len(edit['title']) > 200):
+            raise UserError('approval title edit requires 1..200 characters')
+        edit = resolve_target_reply(proposal, edit)
+        plan_path, _ = self.conversion._paths(run_id, unit_id)
+        plan = read_json(plan_path)
+        if plan and any(key not in plan['request'] or plan['request'][key] != value for key, value in edit.items()):
+            immutable = ('approval edits differ from the immutable saved conversion; revise or cancel the unwritten plan with discovery_conversion_recover (action=revise or action=cancel), or edit the existing task; corrections are never silently ignored')
+            if plan.get('state') == 'cancelled': raise UserError(immutable)
+            # A plan from an earlier reply that stopped before writing takes the corrected edits.
+            # revise refuses (and the plan stays as saved) once anything was written for it.
+            try:
+                self.conversion.revise(run_id, unit_id, expected_plan_revision=content_revision(plan), edits=edit,
+                                       reason='User resent approval with corrections for proposal ' + proposal['proposal_id'])
+            except UserError as exc:
+                raise UserError(immutable + ' (' + str(exc) + ')') from exc
+            return False
+        if not plan:
+            kind = proposal['kind']
+            choice = edit.pop('choice', 'create' if kind == 'new' else '')
+            if choice not in {'create', 'update'}:
+                raise UserError('semantic proposal requires explicit update or create choice')
+            if kind == 'selection' and choice == 'update' and not edit.get('target_task_id'):
+                raise UserError('this proposal lists several existing tasks and none is recommended; ask which task by number ("update 1", "update 2") and pass that position or target_task_id')
+            # A new task with no date from the user takes the date research found in the source.
+            if choice == 'create' and not edit.get('due') and not edit.get('undated') and proposal.get('suggested_due'):
+                edit['due'] = proposal['suggested_due']
+            allowed = {'target_task_id', 'expected_revision', 'area', 'title', 'due', 'undated', 'scope_notes', 'priority', 'scheduled', 'execution_method', 'notes', 'plan', 'checklist', 'active_goal', 'correction_overlay', 'summary', 'subtasks', 'subtasks_skipped_reason'}
+            if set(edit) - allowed: raise UserError('unsupported approval edits: ' + ', '.join(sorted(set(edit) - allowed)))
+            self.conversion.prepare(run_id, unit_id, choice=choice, reason='User approved exact immutable proposal ' + proposal['proposal_id'],
+                                    user_approved=True, **edit)
+        return False
 
     def _decide_resolved(self, args, *, resolve):
-        """Shared immutable prepare/batch-preflight/apply path after caller resolution."""
-        results, dismissed, prepared = [], [], []
+        """Shared immutable prepare/preflight/apply path after caller resolution.
+
+        Each ref is resolved, prepared and applied on its own: one bad ref (expired, dismissed,
+        unknown, a bad edit, a missing due date, a task the user changed) fails only itself and
+        is named in failures; the others still proceed. Bindings that share a task file or a
+        merge group are preflighted and fail together."""
+        results, dismissed, failures, errors = [], [], [], []
+        def fail(ref, exc):
+            failures.append({'ref': str(ref), 'reason': self._approval_failure(exc)})
+            errors.append(exc)
         for ref in args.get('dismiss') or []:
-            proposal = resolve(ref)
-            self.digest.decide(proposal['proposal_id'], 'dismissed')
-            dismissed.append(proposal['proposal_id'])
-        for ref in dict.fromkeys(args.get('approve') or []):
-            proposal = resolve(ref)
-            run_id, unit_id = proposal['run_id'], proposal['unit_id']
-            proposal_state = self.digest._load()['proposals'][proposal['proposal_id']]['state']
-            if proposal_state == 'dismissed':
-                raise UserError('proposal was dismissed; do not prepare or mutate it')
-            if proposal_state == 'complete':
-                prepared.append((proposal, run_id, unit_id, True))
-                continue
-            edit = copy.deepcopy((args.get('edits') or {}).get(str(ref), {}))
-            if 'title' in edit and (not isinstance(edit['title'], str) or not edit['title'].strip() or len(edit['title']) > 200):
-                raise UserError('approval title edit requires 1..200 characters')
-            edit = resolve_target_reply(proposal, edit)
-            plan_path, _ = self.conversion._paths(run_id, unit_id)
-            plan = read_json(plan_path)
-            if plan and any(key not in plan['request'] or plan['request'][key] != value for key, value in edit.items()):
-                raise UserError('approval edits differ from the immutable saved conversion; revise or cancel the unwritten plan with discovery_conversion_recover (action=revise or action=cancel), or edit the existing task; corrections are never silently ignored')
-            if not plan:
-                kind = proposal['kind']
-                choice = edit.pop('choice', 'create' if kind == 'new' else '')
-                if choice not in {'create', 'update'}:
-                    raise UserError('semantic proposal requires explicit update or create choice')
-                if kind == 'selection' and choice == 'update' and not edit.get('target_task_id'):
-                    raise UserError('this proposal lists several existing tasks and none is recommended; ask which task by number ("update 1", "update 2") and pass that position or target_task_id')
-                # A new task with no date from the user takes the date research found in the source.
-                if choice == 'create' and not edit.get('due') and not edit.get('undated') and proposal.get('suggested_due'):
-                    edit['due'] = proposal['suggested_due']
-                allowed = {'target_task_id', 'expected_revision', 'area', 'title', 'due', 'undated', 'scope_notes', 'priority', 'scheduled', 'execution_method', 'notes', 'plan', 'checklist', 'active_goal', 'correction_overlay', 'summary', 'subtasks', 'subtasks_skipped_reason'}
-                if set(edit) - allowed: raise UserError('unsupported approval edits: ' + ', '.join(sorted(set(edit) - allowed)))
-                self.conversion.prepare(run_id, unit_id, choice=choice, reason='User approved exact immutable proposal ' + proposal['proposal_id'],
-                                        user_approved=True, **edit)
-            prepared.append((proposal, run_id, unit_id, False))
-        # Validate/prepare the complete selected batch before the FIRST task write.
-        for group in args.get('merge') or []:
-            if not isinstance(group, list) or len(group) < 2: raise UserError('merge requires groups of at least two approved references')
-            selected = []
-            for ref in group:
+            try:
                 proposal = resolve(ref)
-                hits = [(r, w) for p, r, w, complete in prepared if p['proposal_id'] == proposal['proposal_id'] and not complete]
-                if len(hits) != 1: raise UserError('every merge member must be explicitly approved in this batch')
-                selected += hits
-            self.conversion.merge_prepared(selected, reason='User explicitly merged approved proposals: ' + ', '.join(map(str, group)))
-        # A complete proposal is already done: report its saved receipt, never re-CAS
-        # it against later user edits, so it cannot block new items in the batch.
-        self.conversion.preflight([(r, w) for _, r, w, completed in prepared if not completed])
-        for proposal, run_id, unit_id, completed in prepared:
-            if completed:
-                results.append({**read_json(self.conversion._paths(run_id, unit_id)[1], {}), 'already_complete': True})
+                self.digest.decide(proposal['proposal_id'], 'dismissed')
+                dismissed.append(proposal['proposal_id'])
+            except Exception as exc:  # noqa: BLE001 - one bad ref never blocks the others
+                fail(ref, exc)
+        prepared = []  # (ref, proposal, run_id, unit_id, completed)
+        for ref in dict.fromkeys(args.get('approve') or []):
+            try:
+                proposal = resolve(ref)
+                completed = self._prepare_approval(ref, proposal, args.get('edits') or {})
+                prepared.append((ref, proposal, proposal['run_id'], proposal['unit_id'], completed))
+            except Exception as exc:  # noqa: BLE001
+                fail(ref, exc)
+        for group in args.get('merge') or []:
+            members = []
+            try:
+                if not isinstance(group, list) or len(group) < 2: raise UserError('merge requires groups of at least two approved references')
+                selected = []
+                for ref in group:
+                    proposal = resolve(ref)
+                    hits = [item for item in prepared if item[1]['proposal_id'] == proposal['proposal_id'] and not item[4]]
+                    if len(hits) != 1: raise UserError('every merge member must be explicitly approved in this batch')
+                    members += hits
+                    selected.append((hits[0][2], hits[0][3]))
+                self.conversion.merge_prepared(selected, reason='User explicitly merged approved proposals: ' + ', '.join(map(str, group)))
+            except Exception as exc:  # noqa: BLE001
+                # The user asked for one combined task: never write the members separately.
+                names = [str(r) for r in group] if isinstance(group, list) else [str(group)]
+                prepared = [item for item in prepared if item not in members and str(item[0]) not in names]
+                for name in dict.fromkeys(names):
+                    if not any(f['ref'] == name for f in failures): fail(name, exc)
+        # Bindings sharing a task file or merge group are checked and fail together; others alone.
+        buckets = []  # (keys, items); keys of different buckets never overlap
+        for item in prepared:
+            if item[4]:
+                try:
+                    # A complete proposal is already done: report its saved receipt, never re-CAS it.
+                    results.append({**read_json(self.conversion._paths(item[2], item[3])[1], {}), 'already_complete': True})
+                except Exception as exc:  # noqa: BLE001
+                    fail(item[0], exc)
                 continue
-            self.digest.decide(proposal['proposal_id'], 'approved')
-            receipt = self.conversion.deliver_git(run_id, unit_id) if hasattr(self.rt, 'git') else self.conversion.apply(run_id, unit_id)
-            if receipt['state'] == 'complete': self.digest.decide(proposal['proposal_id'], 'complete')
-            results.append(receipt)
-        return {'results': results, 'dismissed': dismissed}
+            try:
+                plan = read_json(self.conversion._paths(item[2], item[3])[0], {}) or {}
+            except Exception:  # noqa: BLE001 - preflight reports the unreadable plan for this ref
+                plan = {}
+            keys = {k for k in (('path', plan.get('path')), ('merge', plan.get('merge_group'))) if k[1]} or {('unit', item[2], item[3])}
+            items, rest = [item], []
+            for bucket in buckets:
+                if bucket[0] & keys:
+                    keys |= bucket[0]
+                    items = bucket[1] + items
+                else:
+                    rest.append(bucket)
+            buckets = rest + [(keys, items)]
+        for _, items in sorted(buckets, key=lambda b: min(map(prepared.index, b[1]))):
+            items = sorted(items, key=prepared.index)
+            try:
+                self.conversion.preflight([(r, w) for _, _, r, w, _ in items])
+            except Exception as exc:  # noqa: BLE001
+                for item in items: fail(item[0], exc)
+                continue
+            for ref, proposal, run_id, unit_id, _ in items:
+                try:
+                    self.digest.decide(proposal['proposal_id'], 'approved')
+                    receipt = self.conversion.deliver_git(run_id, unit_id) if hasattr(self.rt, 'git') else self.conversion.apply(run_id, unit_id)
+                    if receipt['state'] == 'complete': self.digest.decide(proposal['proposal_id'], 'complete')
+                    results.append(receipt)
+                except Exception as exc:  # noqa: BLE001
+                    fail(ref, exc)
+        if failures and not results and not dismissed:
+            # Nothing went through: the caller sees the error (one ref keeps its own error type).
+            if len(errors) == 1: raise errors[0]
+            raise UserError('; '.join(f"{f['ref']}: {f['reason']}" for f in failures))
+        return {'results': results, 'dismissed': dismissed, 'failures': failures}
 
     def link_audit(self, *, session_id, legacy_roots=()):
         """Read-only HLP-061 audit over the runs this caller may see."""
@@ -2009,7 +2150,16 @@ class DiscoveryIntegration:
                 self.runner._parent(run, session_id)
             return self.project_run(ledger)
         if run_id: return project(self.store.get_run(run_id))
-        return {'runs': [project(r) for r in self._all_runs() if session_id in {r['origin'].get('session_id'), r['origin'].get('stream_origin_session')} or self._actor_allowed(session_id, read=True)]}
+        runs = []
+        for ledger in self._all_runs():
+            if session_id not in {ledger['origin'].get('session_id'), ledger['origin'].get('stream_origin_session')} and not self._actor_allowed(session_id, read=True):
+                continue
+            try:
+                runs.append(project(ledger))
+            except (UserError, OSError, ValueError, KeyError, TypeError):
+                # One unreadable run never hides the others; the dashboard names it.
+                runs.append({'run_id': ledger.get('run_id', ''), 'unreadable': 'could not be read'})
+        return {'runs': runs}
 
     def _run_failures(self, ledger, data):
         """The run's failure records (ledger errors, join and digest failures), each once, with retry state."""
@@ -2065,13 +2215,19 @@ class DiscoveryIntegration:
         proposals = []
         today = self.utcnow().astimezone(ZoneInfo(result['timezone'] or self.rt.settings.timezone)).date().isoformat()
         for frozen in result['proposals']:
-            state = data['proposals'][frozen['proposal_id']]['state']
+            # A proposal record missing from the ledger reads as pending for display;
+            # the approval path itself still refuses an unknown binding.
+            state = data['proposals'].get(frozen['proposal_id'], {}).get('state') or 'pending'
             item = {**copy.deepcopy(frozen), 'state': state, 'expired': frozen['expires'] < today}
             if state in {'approved', 'complete'}:
                 plan_path, _ = self.conversion._paths(result['run_id'], frozen['unit_id'])
                 plan = read_json(plan_path, {})
                 receipt = receipts.get(frozen['unit_id'], {})
-                fm = tf.split_text(plan['postimage'], rt=True)[0] if plan else {}
+                try:
+                    fm = tf.split_text(plan['postimage'], rt=True)[0] if plan else {}
+                except Exception:
+                    fm = {}
+                    item['plan_unreadable'] = 'The saved plan for this proposal could not be read'
                 item['result'] = {'task_id': receipt.get('task_id', plan.get('task_id')),
                                   'title': fm.get('title', frozen['title']),
                                   'operation': 'created' if plan.get('request', {}).get('choice') == 'create' else 'updated',
