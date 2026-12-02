@@ -174,10 +174,36 @@ class DiscoveryConversion:
         return candidate, research, wanted, nominations, workspaces
 
     def _index(self, tasks):
-        index = task_index.refresh(tasks, self.rt.data_dir)
-        if index.errors:
-            raise UserError('canonical task inventory is incomplete; resolve parse failures before matching')
-        return index
+        # An unreadable task file is left out of matching instead of blocking every unit; it
+        # never becomes a destination (it has no parsed task_id), and _unreadable_hits fails
+        # only the units whose identities appear in its raw bytes.
+        return task_index.refresh(tasks, self.rt.data_dir)
+
+    @staticmethod
+    def _identity_needles(wanted):
+        """Raw-text needles for wanted identities: the full id, its thread form, and its distinctive ids."""
+        needles = set()
+        for identity in task_index.match_keys(wanted):
+            parts = identity.split(':')
+            needles.add(identity)
+            tail = {'slack': parts[3:], 'gmail': parts[2:], 'source': parts[4:], 'notion': parts[1:], 'dossier': parts[1:]}.get(parts[0], [])
+            needles.update(x for x in tail if len(x) >= 8)
+        # Compare without separators so a Slack ts in a URL (p171...) or a dashed Notion id still hits.
+        return {re.sub(r'[-.]', '', x.casefold()) for x in needles if x}
+
+    def _unreadable_hits(self, tasks, index, wanted):
+        """Unreadable task files whose raw bytes carry one of the wanted identities."""
+        if not index.errors: return []
+        needles = self._identity_needles(wanted)
+        hits = []
+        for error in index.errors:
+            try:
+                raw = (tasks.root / error['path']).read_bytes().decode('utf-8', 'replace')
+            except OSError:
+                continue
+            haystack = re.sub(r'[-.]', '', raw.casefold())
+            if any(n in haystack for n in needles): hits.append(error)
+        return hits
 
     def match(self, run, wid):
         return self._match(run, wid)[0]
@@ -195,6 +221,12 @@ class DiscoveryConversion:
             if not tf.has_task_tag(nominated.fm) or not nominated.task_id:
                 raise UserError('exact nomination must be a tagged canonical task with stable task_id')
         index = self._index(tasks)
+        hidden = self._unreadable_hits(tasks, index, wanted)
+        if hidden:
+            # A true exact match may sit in a file that cannot be read; never propose a duplicate for it.
+            raise UserError('task file could not be read (parse failure) and may already hold this item: '
+                            + '; '.join(f"{e['path']} ({e['error']})" for e in hidden)
+                            + '. Fix that file and this item will be matched again.')
         exact, semantic = [], []
         closed = []
         # The index names the files that could match; only those are reread in full.
@@ -221,7 +253,9 @@ class DiscoveryConversion:
             elif rel in nominations:
                 semantic.append(target)
         semantic = order_semantic_targets(semantic, research)
-        return {'run_id': run, 'unit_id': wid, 'kind': 'conflict' if len(exact) > 1 else 'exact' if exact else 'selection' if len(semantic) > 1 else 'semantic' if semantic else 'new', 'targets': exact or semantic, 'closed_related': closed, 'research': research}, self._signature(index, wanted, nominations, workspaces)
+        outcome = {'run_id': run, 'unit_id': wid, 'kind': 'conflict' if len(exact) > 1 else 'exact' if exact else 'selection' if len(semantic) > 1 else 'semantic' if semantic else 'new', 'targets': exact or semantic, 'closed_related': closed, 'research': research}
+        if index.errors: outcome['unreadable_tasks'] = index.errors  # left out of matching; named so they get fixed
+        return outcome, self._signature(index, wanted, nominations, workspaces)
 
     @staticmethod
     def _signature(index, wanted, nominations, workspaces):
@@ -232,7 +266,10 @@ class DiscoveryConversion:
         saved = plan.get('exact_signature')
         if saved is None: return False  # plan prepared before signatures were saved
         _, _, wanted, nominations, workspaces = self._inputs(run, wid)
-        return self._signature(self._index(self.rt.store()), wanted, nominations, workspaces) == saved
+        tasks = self.rt.store()
+        index = self._index(tasks)
+        if self._unreadable_hits(tasks, index, wanted): return False  # full match decides (and refuses)
+        return self._signature(index, wanted, nominations, workspaces) == saved
 
     def _destination_changed(self, run, wid, plan):
         """destination_changed, deciding from the index alone when no exact candidate changed."""

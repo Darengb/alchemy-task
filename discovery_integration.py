@@ -1928,71 +1928,157 @@ class DiscoveryIntegration:
         days = None if exact is not None or transcript_runs is None else {data['digests'][r]['stream']: data['digests'][r]['day'] for r in transcript_runs}
         def resolve(ref):
             return self.digest.resolve(str(ref), session_id=session_id, today=today, day=args.get('day', ''), stream=value, runs=exact, days=days)
-        # Resolve the whole reply before the first dismissal or conversion writes anything.
-        resolved = {str(ref): resolve(ref) for ref in refs}
-        return self._decide_resolved(args, resolve=lambda ref: resolved.get(str(ref)) or resolve(ref))
+        # Resolve every ref first; one unknown, ambiguous or expired ref fails only itself.
+        resolved = {}
+        for ref in refs:
+            try:
+                resolved[str(ref)] = resolve(ref)
+            except UserError as exc:
+                resolved[str(ref)] = exc
+        def lookup(ref):
+            hit = resolved.get(str(ref))
+            if hit is None: hit = resolve(ref)
+            if isinstance(hit, Exception): raise hit
+            return hit
+        return self._decide_resolved(args, resolve=lookup)
+
+    @staticmethod
+    def _approval_failure(exc):
+        """One ref's failure in plain words."""
+        if isinstance(exc, tf.ConcurrentEditError):
+            return 'the task changed since the digest (' + str(exc) + '); read the task again and approve again'
+        if isinstance(exc, (UserError, ValueError, OSError)) and str(exc):
+            return str(exc)
+        return 'could not be approved (' + type(exc).__name__ + (': ' + str(exc) if str(exc) else '') + ')'
+
+    def _prepare_approval(self, ref, proposal, edits):
+        """Prepare (or reuse, or revise while still unwritten) one approved proposal's conversion plan."""
+        run_id, unit_id = proposal['run_id'], proposal['unit_id']
+        proposal_state = self.digest._load()['proposals'][proposal['proposal_id']]['state']
+        if proposal_state == 'dismissed':
+            raise UserError('proposal was dismissed; do not prepare or mutate it')
+        if proposal_state == 'complete':
+            return True
+        edit = copy.deepcopy(edits.get(str(ref), {}))
+        if 'title' in edit and (not isinstance(edit['title'], str) or not edit['title'].strip() or len(edit['title']) > 200):
+            raise UserError('approval title edit requires 1..200 characters')
+        edit = resolve_target_reply(proposal, edit)
+        plan_path, _ = self.conversion._paths(run_id, unit_id)
+        plan = read_json(plan_path)
+        if plan and any(key not in plan['request'] or plan['request'][key] != value for key, value in edit.items()):
+            immutable = ('approval edits differ from the immutable saved conversion; revise or cancel the unwritten plan with discovery_conversion_recover (action=revise or action=cancel), or edit the existing task; corrections are never silently ignored')
+            if plan.get('state') == 'cancelled': raise UserError(immutable)
+            # A plan from an earlier reply that stopped before writing takes the corrected edits.
+            # revise refuses (and the plan stays as saved) once anything was written for it.
+            try:
+                self.conversion.revise(run_id, unit_id, expected_plan_revision=content_revision(plan), edits=edit,
+                                       reason='User resent approval with corrections for proposal ' + proposal['proposal_id'])
+            except UserError as exc:
+                raise UserError(immutable + ' (' + str(exc) + ')') from exc
+            return False
+        if not plan:
+            kind = proposal['kind']
+            choice = edit.pop('choice', 'create' if kind == 'new' else '')
+            if choice not in {'create', 'update'}:
+                raise UserError('semantic proposal requires explicit update or create choice')
+            if kind == 'selection' and choice == 'update' and not edit.get('target_task_id'):
+                raise UserError('this proposal lists several existing tasks and none is recommended; ask which task by number ("update 1", "update 2") and pass that position or target_task_id')
+            # A new task with no date from the user takes the date research found in the source.
+            if choice == 'create' and not edit.get('due') and not edit.get('undated') and proposal.get('suggested_due'):
+                edit['due'] = proposal['suggested_due']
+            allowed = {'target_task_id', 'expected_revision', 'area', 'title', 'due', 'undated', 'scope_notes', 'priority', 'scheduled', 'execution_method', 'notes', 'plan', 'checklist', 'active_goal', 'correction_overlay', 'summary', 'subtasks', 'subtasks_skipped_reason'}
+            if set(edit) - allowed: raise UserError('unsupported approval edits: ' + ', '.join(sorted(set(edit) - allowed)))
+            self.conversion.prepare(run_id, unit_id, choice=choice, reason='User approved exact immutable proposal ' + proposal['proposal_id'],
+                                    user_approved=True, **edit)
+        return False
 
     def _decide_resolved(self, args, *, resolve):
-        """Shared immutable prepare/batch-preflight/apply path after caller resolution."""
-        results, dismissed, prepared = [], [], []
+        """Shared immutable prepare/preflight/apply path after caller resolution.
+
+        Each ref is resolved, prepared and applied on its own: one bad ref (expired, dismissed,
+        unknown, a bad edit, a missing due date, a task the user changed) fails only itself and
+        is named in failures; the others still proceed. Bindings that share a task file or a
+        merge group are preflighted and fail together."""
+        results, dismissed, failures, errors = [], [], [], []
+        def fail(ref, exc):
+            failures.append({'ref': str(ref), 'reason': self._approval_failure(exc)})
+            errors.append(exc)
         for ref in args.get('dismiss') or []:
-            proposal = resolve(ref)
-            self.digest.decide(proposal['proposal_id'], 'dismissed')
-            dismissed.append(proposal['proposal_id'])
-        for ref in dict.fromkeys(args.get('approve') or []):
-            proposal = resolve(ref)
-            run_id, unit_id = proposal['run_id'], proposal['unit_id']
-            proposal_state = self.digest._load()['proposals'][proposal['proposal_id']]['state']
-            if proposal_state == 'dismissed':
-                raise UserError('proposal was dismissed; do not prepare or mutate it')
-            if proposal_state == 'complete':
-                prepared.append((proposal, run_id, unit_id, True))
-                continue
-            edit = copy.deepcopy((args.get('edits') or {}).get(str(ref), {}))
-            if 'title' in edit and (not isinstance(edit['title'], str) or not edit['title'].strip() or len(edit['title']) > 200):
-                raise UserError('approval title edit requires 1..200 characters')
-            edit = resolve_target_reply(proposal, edit)
-            plan_path, _ = self.conversion._paths(run_id, unit_id)
-            plan = read_json(plan_path)
-            if plan and any(key not in plan['request'] or plan['request'][key] != value for key, value in edit.items()):
-                raise UserError('approval edits differ from the immutable saved conversion; revise or cancel the unwritten plan with discovery_conversion_recover (action=revise or action=cancel), or edit the existing task; corrections are never silently ignored')
-            if not plan:
-                kind = proposal['kind']
-                choice = edit.pop('choice', 'create' if kind == 'new' else '')
-                if choice not in {'create', 'update'}:
-                    raise UserError('semantic proposal requires explicit update or create choice')
-                if kind == 'selection' and choice == 'update' and not edit.get('target_task_id'):
-                    raise UserError('this proposal lists several existing tasks and none is recommended; ask which task by number ("update 1", "update 2") and pass that position or target_task_id')
-                # A new task with no date from the user takes the date research found in the source.
-                if choice == 'create' and not edit.get('due') and not edit.get('undated') and proposal.get('suggested_due'):
-                    edit['due'] = proposal['suggested_due']
-                allowed = {'target_task_id', 'expected_revision', 'area', 'title', 'due', 'undated', 'scope_notes', 'priority', 'scheduled', 'execution_method', 'notes', 'plan', 'checklist', 'active_goal', 'correction_overlay', 'summary', 'subtasks', 'subtasks_skipped_reason'}
-                if set(edit) - allowed: raise UserError('unsupported approval edits: ' + ', '.join(sorted(set(edit) - allowed)))
-                self.conversion.prepare(run_id, unit_id, choice=choice, reason='User approved exact immutable proposal ' + proposal['proposal_id'],
-                                        user_approved=True, **edit)
-            prepared.append((proposal, run_id, unit_id, False))
-        # Validate/prepare the complete selected batch before the FIRST task write.
-        for group in args.get('merge') or []:
-            if not isinstance(group, list) or len(group) < 2: raise UserError('merge requires groups of at least two approved references')
-            selected = []
-            for ref in group:
+            try:
                 proposal = resolve(ref)
-                hits = [(r, w) for p, r, w, complete in prepared if p['proposal_id'] == proposal['proposal_id'] and not complete]
-                if len(hits) != 1: raise UserError('every merge member must be explicitly approved in this batch')
-                selected += hits
-            self.conversion.merge_prepared(selected, reason='User explicitly merged approved proposals: ' + ', '.join(map(str, group)))
-        # A complete proposal is already done: report its saved receipt, never re-CAS
-        # it against later user edits, so it cannot block new items in the batch.
-        self.conversion.preflight([(r, w) for _, r, w, completed in prepared if not completed])
-        for proposal, run_id, unit_id, completed in prepared:
-            if completed:
-                results.append({**read_json(self.conversion._paths(run_id, unit_id)[1], {}), 'already_complete': True})
+                self.digest.decide(proposal['proposal_id'], 'dismissed')
+                dismissed.append(proposal['proposal_id'])
+            except Exception as exc:  # noqa: BLE001 - one bad ref never blocks the others
+                fail(ref, exc)
+        prepared = []  # (ref, proposal, run_id, unit_id, completed)
+        for ref in dict.fromkeys(args.get('approve') or []):
+            try:
+                proposal = resolve(ref)
+                completed = self._prepare_approval(ref, proposal, args.get('edits') or {})
+                prepared.append((ref, proposal, proposal['run_id'], proposal['unit_id'], completed))
+            except Exception as exc:  # noqa: BLE001
+                fail(ref, exc)
+        for group in args.get('merge') or []:
+            members = []
+            try:
+                if not isinstance(group, list) or len(group) < 2: raise UserError('merge requires groups of at least two approved references')
+                selected = []
+                for ref in group:
+                    proposal = resolve(ref)
+                    hits = [item for item in prepared if item[1]['proposal_id'] == proposal['proposal_id'] and not item[4]]
+                    if len(hits) != 1: raise UserError('every merge member must be explicitly approved in this batch')
+                    members += hits
+                    selected.append((hits[0][2], hits[0][3]))
+                self.conversion.merge_prepared(selected, reason='User explicitly merged approved proposals: ' + ', '.join(map(str, group)))
+            except Exception as exc:  # noqa: BLE001
+                # The user asked for one combined task: never write the members separately.
+                names = [str(r) for r in group] if isinstance(group, list) else [str(group)]
+                prepared = [item for item in prepared if item not in members and str(item[0]) not in names]
+                for name in dict.fromkeys(names):
+                    if not any(f['ref'] == name for f in failures): fail(name, exc)
+        # Bindings sharing a task file or merge group are checked and fail together; others alone.
+        buckets = []  # (keys, items); keys of different buckets never overlap
+        for item in prepared:
+            if item[4]:
+                try:
+                    # A complete proposal is already done: report its saved receipt, never re-CAS it.
+                    results.append({**read_json(self.conversion._paths(item[2], item[3])[1], {}), 'already_complete': True})
+                except Exception as exc:  # noqa: BLE001
+                    fail(item[0], exc)
                 continue
-            self.digest.decide(proposal['proposal_id'], 'approved')
-            receipt = self.conversion.deliver_git(run_id, unit_id) if hasattr(self.rt, 'git') else self.conversion.apply(run_id, unit_id)
-            if receipt['state'] == 'complete': self.digest.decide(proposal['proposal_id'], 'complete')
-            results.append(receipt)
-        return {'results': results, 'dismissed': dismissed}
+            try:
+                plan = read_json(self.conversion._paths(item[2], item[3])[0], {}) or {}
+            except Exception:  # noqa: BLE001 - preflight reports the unreadable plan for this ref
+                plan = {}
+            keys = {k for k in (('path', plan.get('path')), ('merge', plan.get('merge_group'))) if k[1]} or {('unit', item[2], item[3])}
+            items, rest = [item], []
+            for bucket in buckets:
+                if bucket[0] & keys:
+                    keys |= bucket[0]
+                    items = bucket[1] + items
+                else:
+                    rest.append(bucket)
+            buckets = rest + [(keys, items)]
+        for _, items in sorted(buckets, key=lambda b: min(map(prepared.index, b[1]))):
+            items = sorted(items, key=prepared.index)
+            try:
+                self.conversion.preflight([(r, w) for _, _, r, w, _ in items])
+            except Exception as exc:  # noqa: BLE001
+                for item in items: fail(item[0], exc)
+                continue
+            for ref, proposal, run_id, unit_id, _ in items:
+                try:
+                    self.digest.decide(proposal['proposal_id'], 'approved')
+                    receipt = self.conversion.deliver_git(run_id, unit_id) if hasattr(self.rt, 'git') else self.conversion.apply(run_id, unit_id)
+                    if receipt['state'] == 'complete': self.digest.decide(proposal['proposal_id'], 'complete')
+                    results.append(receipt)
+                except Exception as exc:  # noqa: BLE001
+                    fail(ref, exc)
+        if failures and not results and not dismissed:
+            # Nothing went through: the caller sees the error (one ref keeps its own error type).
+            if len(errors) == 1: raise errors[0]
+            raise UserError('; '.join(f"{f['ref']}: {f['reason']}" for f in failures))
+        return {'results': results, 'dismissed': dismissed, 'failures': failures}
 
     def link_audit(self, *, session_id, legacy_roots=()):
         """Read-only HLP-061 audit over the runs this caller may see."""

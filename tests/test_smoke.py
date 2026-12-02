@@ -542,3 +542,52 @@ def test_one_unreadable_mail_thread_never_fails_the_source(tmp_path):
     assert len(page["items"]) == 2
     assert any("Transcript reports" in p for p in page["collection"]["partial"])
 
+
+def test_one_unreadable_task_file_does_not_block_matching(settings, data_dir):
+    """A broken task file is left out of matching; only an item whose identity sits in it is held back."""
+    from alchemy_task import runtime
+    from alchemy_task.core.discovery_identity import UserError
+    from alchemy_task.discovery_conversion import DiscoveryConversion
+    rt = runtime.Runtime(FakeCtx({"workspace_root": settings.workspace_root, "timezone": settings.timezone}, data_dir), settings, data_dir)
+    store, run = _accepted_run(data_dir)
+    unit = next(c["candidate_id"] for c in store.get_run(run)["candidates"] if c.get("parent_candidate_id"))
+    conversion = DiscoveryConversion(rt, store)
+    broken = settings.root() / "areas" / "work" / "tasks" / "2026-11-02-broken.md"
+    broken.write_bytes(b"---\ntitle: [unclosed\ntags: [task]\n---\nUnrelated note.\n")
+    found = conversion.match(run, unit)
+    assert found["kind"] == "new" and any(e["path"].endswith("2026-11-02-broken.md") for e in found["unreadable_tasks"])
+    broken.write_bytes(b"---\ntitle: [unclosed\ntags: [task]\n---\nFrom slack:T1:C1:171.1:171.2\n")
+    with pytest.raises(UserError):
+        conversion.match(run, unit)  # a possible exact match hidden in the broken file is never proposed as new
+
+
+def test_one_bad_ref_in_a_reply_does_not_block_the_others(settings, data_dir, tmp_path):
+    """'A create, B create, X' where B has no date and X is unknown: A is written, B and X are named."""
+    from alchemy_task import runtime
+    from alchemy_task.discovery_integration import DiscoveryIntegration
+    ctx = FakeCtx({"workspace_root": settings.workspace_root, "timezone": settings.timezone}, data_dir)
+    rt = runtime.Runtime(ctx, settings, data_dir)
+    ctx.state.set("streams", {"work": {"name": "work", "mode": "production", "areas": ["work"], "research_cap": 50,
+                                       "sources": [{"name": "Feed", "scope": ["board"], "method": "reader"}],
+                                       "deliver": "origin", "origin_session": "parent", "label": "", "relist_repeats": True}})
+    integration = DiscoveryIntegration(rt, profile_home=tmp_path / "profile")
+    pids = []
+    for due in ("2030-01-07", None):
+        store, run = _accepted_run(data_dir, suggested_due=due)
+        for c in store.get_run(run)["candidates"]:
+            if c.get("parent_candidate_id"):
+                integration.record_decision(run, c["candidate_id"], decision="propose", reason="New action.", session_id="parent")
+        integration.finalize(run, session_id="parent")
+        pids.append(integration.project_run(store.get_run(run))["proposals"][0]["proposal_id"])
+    a, b = pids
+    binding = integration.digest._load()["proposals"][a]["binding"]
+    # An earlier reply prepared A and stopped before writing; the resent reply corrects its date.
+    integration.conversion.prepare(binding["run_id"], binding["unit_id"], choice="create", reason="Earlier reply.",
+                                   user_approved=True, area="work", due="2030-01-05")
+    result = integration.decide({"approve": [a, b, "p_unknown"], "edits": {a: {"area": "work", "due": "2030-01-09"}, b: {"area": "work"}}},
+                                session_id="parent")
+    assert len(result["results"]) == 1
+    task = rt.store().resolve(result["results"][0]["task_id"])
+    assert str(task.fm["due"]) == "2030-01-09"
+    assert {f["ref"] for f in result["failures"]} == {b, "p_unknown"}
+    assert integration.digest._load()["proposals"][b]["state"] == "pending"  # still replyable once a date is given
