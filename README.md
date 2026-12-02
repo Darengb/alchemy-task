@@ -93,7 +93,9 @@ Tested end to end on a real iPhone with self-hosted Hermes. On Nous Cloud agents
 ## Install
 
 - **Desktop app or Webapp (recommended):** Capabilities → Plugins → Install, source `Darengb/alchemy-task`.
-  This installs the agent plugin and the **Tasks** page in the sidebar together.
+  This installs the agent plugin and the **Tasks** page in the sidebar together. The page starts switched
+  off: in each app, browser or phone where you want it, open **Capabilities → Plugins** and switch
+  **Alchemy Task** on (the choice is saved per surface).
 - **Command line:** `hermes plugins install Darengb/alchemy-task --enable`, then restart the gateway (and the
   web dashboard, for its Tasks tab). A command-line install does not copy the desktop page into the app's
   `desktop-plugins` folder; to get the **Tasks** sidebar page, also run
