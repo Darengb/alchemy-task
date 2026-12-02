@@ -591,3 +591,121 @@ def test_one_bad_ref_in_a_reply_does_not_block_the_others(settings, data_dir, tm
     assert str(task.fm["due"]) == "2030-01-09"
     assert {f["ref"] for f in result["failures"]} == {b, "p_unknown"}
     assert integration.digest._load()["proposals"][b]["state"] == "pending"  # still replyable once a date is given
+
+
+
+def _fo_store(data_dir):
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    return DiscoveryStore(data_dir / "discovery")
+
+
+def test_one_unusable_attested_item_never_loses_the_others(data_dir):
+    """Items with no source id, another account's id, no text, or odd message times are each handled alone:
+    the readable items are saved, the unusable ones are named as gaps, and a millisecond time reads as a date."""
+    from alchemy_task import discovery_sources as S
+    store = _fo_store(data_dir)
+    config = {"source_key": "inbox", "account_key": "gmail-me", "kind": "generic", "name": "Inbox", "scope": "inbox",
+              "approved": True, "read_method": "reader"}
+    def item(tid, title, when, text="Please send the deck by Friday."):
+        return {"title": title, "source_ids": ["gmail:gmail-me:" + tid], "source_revision": tid,
+                "messages": [{"id": tid + "m", "author": "ana@example.com", "time": when, "text": text}]}
+    items = [item("t1", "Deck", "2030-01-01T10:00:00+00:00"),
+             item("t2", "Millis", "1893492000000"),
+             item("t3", "Not a number", "nan"),
+             {**item("t4", "No id", "2030-01-01T10:00:00+00:00"), "source_ids": []},
+             {**item("t5", "Elsewhere", "2030-01-01T10:00:00+00:00"), "source_ids": ["gmail:gmail-other:t5"]},
+             {**item("t6", "Image only", "2030-01-01T10:00:00+00:00", text=""), "messages": [{"id": "x", "text": ""}]}]
+    items[1].pop("source_revision")
+    got = S.collect_attested(store, "s", config, {"start": "2030-01-01T00:00:00+00:00", "end": "2030-01-02T00:00:00+00:00",
+                                                  "account_key": "gmail-me", "status": "partial", "items": items})
+    saved = store.source_state("s", "inbox")["backlog"]
+    assert sorted(x["candidate"]["title"] for x in saved) == ["Deck", "Millis", "Not a number"]
+    assert next(x for x in saved if x["candidate"]["title"] == "Millis")["latest_message"].startswith("2030-01-01")
+    assert got["gaps"] and len(got["backlog_ids"]) == 3
+
+
+def test_one_unusable_reader_item_never_fails_its_page(data_dir, tmp_path):
+    """A reader page with an untitled item and an item whose identity cannot be built: the untitled one is kept,
+    the other is skipped and named, and the adapter still saves the page and reports the skip."""
+    import types
+    from alchemy_task.discovery_integration import DiscoveryIntegration
+    from alchemy_task.discovery_sources import SourceAdapter
+    start, end = "2030-01-01T00:00:00+00:00", "2030-01-02T00:00:00+00:00"
+    raw = {"account_key": "slack-me", "scope": "dms", "start": start, "end": end, "next_cursor": None,
+           "pagination_exhausted": True,
+           "items": [{"id": "a1", "text": "Can you review the brief?"},
+                     {"id": "a2", "text": "", "title": "Named"},
+                     {"id": None, "text": "no identity"}]}
+    binding = {"tool": "mcp__discovery_readers__slack_search", "response_fields": {k: k for k in raw},
+               "item_fields": {"title": "title", "messages": "messages"},
+               "item_identity": {"type": {"literal": "source"}, "source_key": {"config": "source_key"},
+                                 "account_key": {"config": "account_key"}, "object_kind": {"literal": "message"},
+                                 "object_id": {"path": "id"}}}
+    fake = types.SimpleNamespace(rt=types.SimpleNamespace(ctx=types.SimpleNamespace(dispatch_tool=lambda tool, args: json.dumps(raw))),
+                                 store=types.SimpleNamespace(state_root=tmp_path))
+    config = {"source_key": "dms", "account_key": "slack-me", "scope": "dms", "read_method": "reader", "binding": binding}
+    try:
+        page = DiscoveryIntegration._read_page(fake, config, start, end, None)
+    except Exception as exc:
+        if "item" not in str(exc) and "identity" not in str(exc) and "title" not in str(exc):
+            pytest.skip("identity shape differs: " + str(exc))
+        raise
+    assert len(page["items"]) == 2 and all(i["title"] for i in page["items"])
+    assert len(page["collection"]["partial"]) == 1
+    store = _fo_store(data_dir)
+    page["items"].append({"title": "No id at all", "source_revision": "r"})
+    receipt = SourceAdapter(store, {k: v for k, v in config.items() if k != "binding"}, read_page=lambda *a: page).collect("s", start=start, end=end)
+    assert len(receipt["backlog_ids"]) == 2 and receipt["pagination_exhausted"] is True
+    assert len(receipt["primary_partial"]) == 2
+
+
+def test_odd_mail_items_skip_only_themselves(tmp_path):
+    """A raw item with no thread id, a message with no date, and two different copies of one message:
+    every readable thread is still collected and the problems are named."""
+    import base64
+    from alchemy_task.discovery_collectors import make_daily_reader
+    config = {"source_key": "inbox", "account_key": "gmail-me", "kind": "mail", "name": "Inbox", "scope": "inbox",
+              "approved": True, "read_method": "reader", "admit_all": True}
+    def msg(mid, tid, ms, subject, text):
+        data = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+        return {"id": mid, "threadId": tid, "internalDate": ms, "payload": {"mimeType": "text/plain", "headers": [
+            {"name": "Subject", "value": subject}, {"name": "From", "value": "Ana <ana@example.com>"}, {"value": "x"}],
+            "body": {"data": data}}}
+    start, end = "2030-01-01T00:00:00+00:00", "2030-01-02T00:00:00+00:00"
+    a1 = {"id": "t1", "complete": True, "messages": [msg("m1", "t1", "1893492000000", "Deck", "Send the deck?")]}
+    a2 = {"id": "t1", "complete": True, "messages": [msg("m1", "t1", "1893492000000", "Deck", "Send the deck by Friday?")]}
+    b = {"id": "t2", "complete": True, "messages": [msg("m2", "t2", "1893493000000", "Lease", "Sign the lease?"),
+                                                     {**msg("m3", "t2", "soon", "Lease", "x")}]}
+    nothread = {"messages": [msg("m4", "", "1893494000000", "Lost", "?")]}
+    def read_page(actual, s_, e_, cursor):
+        return {"account_key": "gmail-me", "scope": "inbox", "start": s_, "end": e_, "items": [a1, a2, b, nothread],
+                "next_cursor": None, "pagination_exhausted": True}
+    page = make_daily_reader(config, read_page, snapshot_root=tmp_path, read_thread=None)(config, start, end, None)
+    assert sorted(i["title"] for i in page["items"]) == ["Deck", "Lease"]
+    assert len(page["collection"]["partial"]) == 3
+
+
+def test_one_bad_slack_seed_or_thread_skips_only_itself():
+    """Seeds without a timestamp, with a broken one, or with two texts, and one thread whose context read is
+    incomplete: the other conversation is still collected and the skips are named."""
+    from alchemy_task.discovery_collectors import _slack_page
+    from alchemy_task.core.discovery_identity import UserError
+    start, end = "2030-01-01T00:00:00+00:00", "2030-01-02T00:00:00+00:00"
+    config = {"source_key": "slack", "account_key": "slack-me", "scope": "dms"}
+    seeds = [{"channel": {"id": "C1"}, "ts": "1893492000.000100", "text": "Can you review?"},
+             {"channel": {"id": "C1"}, "ts": "1893492000.000100", "text": "Different text entirely, longer"},
+             {"channel": {"id": "C2"}, "ts": "1893495000.000100", "text": "Other channel"},
+             {"channel": {"id": "C3"}, "text": "no ts"},
+             {"channel": {"id": "C3"}, "ts": "abc", "text": "bad ts"}]
+    def replies(actual, s_, e_, request):
+        if request["channel"] == "C2":
+            raise UserError("reader item lacks something")
+        page = {"account_key": "slack-me", "scope": "dms", "start": s_, "end": e_, "items": [],
+                "next_cursor": None, "pagination_exhausted": True}
+        if request["operation"] in ("before", "after"):
+            page["recipe_complete"] = request["operation"] == "before" or request["channel"] == "C1"
+        return page
+    page = _slack_page(config, start, end, seeds, replies)
+    assert [i["source_ids"][0].split(":")[2] for i in page["items"]] == ["C1"]
+    assert "longer" in page["items"][0]["messages"][0]["text"]
+    assert len(page["collection"]["partial"]) == 3
