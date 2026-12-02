@@ -32,6 +32,25 @@ from .core import run_summaries as _summaries
 from .core import task_index
 
 
+def _pick_or_none(value, path):
+    """An optional item field: missing reads as None, so one sparse item keeps its other fields."""
+    try:
+        return _pick(value, path)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _fallback_title(mapped, item):
+    """A short title for a reader item without one: the first line of its text, else 'Untitled message'."""
+    for source in (mapped, item if isinstance(item, dict) else {}):
+        for key in ('text', 'body', 'snippet', 'content'):
+            value = source.get(key) if isinstance(source, dict) else None
+            if isinstance(value, str) and value.strip():
+                line = ' '.join(value.strip().splitlines()[0].split())
+                return (line[:77] + '...') if len(line) > 80 else line
+    return 'Untitled message'
+
+
 def _pick(value, path):
     if not isinstance(path, str): raise UserError('response mapping path must be text')
     for part in path.split('.') if path else []:
@@ -973,27 +992,40 @@ class DiscoveryIntegration:
             from .core.discovery_identity import canonical_source_id
             items = result.get('items')
             if not isinstance(items, list): raise UserError('reader item mapping requires structured array')
-            normalized = []
-            for item in items:
-                mapped = {k: _pick(item, path) for k, path in binding.get('item_fields', {}).items()}
-                identity = binding.get('item_identity')
-                if identity:
-                    fields = {}
-                    for key, selector in identity.items():
-                        if not isinstance(selector, dict) or len(selector) != 1:
-                            raise UserError('identity selector requires exactly path, config or literal')
-                        kind, value = next(iter(selector.items()))
-                        if kind == 'path': fields[key] = _pick(item, value)
-                        elif kind == 'config' and value in {'account_key', 'source_key'}: fields[key] = config[value]
-                        elif kind == 'literal' and key in {'type', 'object_kind'}: fields[key] = value
-                        else: raise UserError('identity authority must come from actual item or scoped config')
-                    mapped['source_ids'] = [canonical_source_id(fields)]
-                if not mapped.get('source_revision'):
-                    mapped['source_revision'] = content_revision(item)
-                if not mapped.get('title'): raise UserError('reader item lacks mapped title')
-                mapped['reader_item'] = copy.deepcopy(item)
+            identity = binding.get('item_identity')
+            # Selector shape and authority are binding configuration: checked once, strictly.
+            for key, selector in (identity or {}).items():
+                if not isinstance(selector, dict) or len(selector) != 1:
+                    raise UserError('identity selector requires exactly path, config or literal')
+                kind, value = next(iter(selector.items()))
+                if not (kind == 'path' or (kind == 'config' and value in {'account_key', 'source_key'})
+                        or (kind == 'literal' and key in {'type', 'object_kind'})):
+                    raise UserError('identity authority must come from actual item or scoped config')
+            normalized, skipped = [], []
+            for n, item in enumerate(items, 1):
+                # One item whose identity cannot be built is left out and named; the rest of the page is kept.
+                try:
+                    mapped = {k: _pick_or_none(item, path) for k, path in binding.get('item_fields', {}).items()}
+                    if identity:
+                        fields = {}
+                        for key, selector in identity.items():
+                            kind, value = next(iter(selector.items()))
+                            fields[key] = _pick(item, value) if kind == 'path' else config[value] if kind == 'config' else value
+                        mapped['source_ids'] = [canonical_source_id(fields)]
+                    if not mapped.get('source_revision'):
+                        mapped['source_revision'] = content_revision(item)
+                    if not mapped.get('title'):
+                        mapped['title'] = _fallback_title(mapped, item)
+                    mapped['reader_item'] = copy.deepcopy(item)
+                except Exception as exc:  # noqa: BLE001 - fail open per item
+                    reason = ('missing field ' if isinstance(exc, KeyError) else '') + ' '.join(str(exc).split())[:100]
+                    skipped.append('item %d skipped: %s' % (n, reason or type(exc).__name__))
+                    continue
                 normalized.append(mapped)
             result['items'] = normalized
+            if skipped:
+                collection = result.get('collection') if isinstance(result.get('collection'), dict) else {}
+                result['collection'] = {**collection, 'partial': list(collection.get('partial') or []) + skipped}
         result['reader_evidence'] = {'tool': binding['tool'], 'arguments': args, 'response': raw, 'capability': capability}
         proof = content_revision(result['reader_evidence']).split(':')[-1]
         atomic_json(self.store.state_root / 'source-evidence' / (proof + '.json'), result['reader_evidence'])

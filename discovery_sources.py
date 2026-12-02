@@ -184,6 +184,14 @@ def _mail_admits(full, ordered, config):
     return True
 
 
+def _mail_time(msg):
+    """internalDate as int milliseconds, else None."""
+    try:
+        return int(str(msg.get('internalDate')))
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize_mail_threads(threads, config):
     """Daily full-thread-before-sender-admission projection, no clipping.
 
@@ -192,58 +200,74 @@ def normalize_mail_threads(threads, config):
     """
     by_thread = {}
     for thread in threads:
-        tid = thread['id']
+        # Fail open per thread and message: an unreadable one is left out, the rest are kept.
+        tid = thread.get('id') if isinstance(thread, dict) else None
+        if not tid or not isinstance(thread.get('messages'), list):
+            continue
         target = by_thread.setdefault(tid, {})
         for msg in thread['messages']:
+            if not isinstance(msg, dict) or not msg.get('id') or _mail_time(msg) is None:
+                continue
             mid = msg['id']
             if mid in target and target[mid] != msg:
-                raise UserError('contradictory full message snapshot')
+                # Two different copies of one message: keep the later, then longer, one.
+                msg = max(target[mid], msg, key=lambda m: (_mail_time(m), len(json.dumps(m, sort_keys=True, default=str))))
             target[mid] = msg
+    # Config problems stay strict: check them once, outside the per-thread fail-open loop.
+    for key in ('window_start', 'window_end'):
+        if config.get(key):
+            _date(config[key])
+    if config.get('kind') == 'transcript':
+        transcript_senders(config)
+        transcript_keywords(config)
     out = []
     for tid, messages in by_thread.items():
-        ordered = sorted(messages.values(), key=lambda m: int(m['internalDate']))
-        if not ordered:
-            continue
-        full = []
-        for msg in ordered:
-            payload = msg.get('payload') or {}
-            headers = {h['name'].lower(): h.get('value', '') for h in payload.get('headers', [])}
-            sender = parseaddr(headers.get('from', ''))[1].lower()
-            entry = {'id': msg['id'], 'from': sender, 'subject': headers.get('subject', ''), 'date': msg['internalDate'], 'body': extract_message_text(payload)}
-            # Bulk/auto-reply markers let pre-research screening drop newsletters and auto-replies.
-            marks = {k: headers[k] for k in SCREENING_HEADERS if k in headers}
-            if marks: entry['headers'] = marks
-            full.append(entry)
-        if config.get('kind') == 'transcript':
-            # A thread its mailbox source admits (for example notes a colleague forwarded) is that
-            # mailbox's one candidate, notes included; never a second transcript candidate.
-            admission = config.get('mailbox_admission')
-            if isinstance(admission, dict) and _mail_admits(full, ordered, {**admission, 'window_start': config.get('window_start')}):
+        try:
+            ordered = sorted(messages.values(), key=_mail_time)
+            if not ordered:
                 continue
-            senders = transcript_senders(config)
-            keywords = transcript_keywords(config)
-            for raw, msg in zip(ordered, full):
-                when = int(msg['date']) / 1000
-                if not sender_matches(msg['from'], senders):
+            full = []
+            for msg in ordered:
+                payload = msg.get('payload') if isinstance(msg.get('payload'), dict) else {}
+                headers = {str(h.get('name', '')).lower(): h.get('value', '') for h in payload.get('headers') or [] if isinstance(h, dict)}
+                sender = parseaddr(headers.get('from', ''))[1].lower()
+                entry = {'id': msg['id'], 'from': sender, 'subject': headers.get('subject', ''), 'date': msg['internalDate'], 'body': extract_message_text(payload)}
+                # Bulk/auto-reply markers let pre-research screening drop newsletters and auto-replies.
+                marks = {k: headers[k] for k in SCREENING_HEADERS if k in headers}
+                if marks: entry['headers'] = marks
+                full.append(entry)
+            if config.get('kind') == 'transcript':
+                # A thread its mailbox source admits (for example notes a colleague forwarded) is that
+                # mailbox's one candidate, notes included; never a second transcript candidate.
+                admission = config.get('mailbox_admission')
+                if isinstance(admission, dict) and _mail_admits(full, ordered, {**admission, 'window_start': config.get('window_start')}):
                     continue
-                if config.get('window_start') and when < _date(config['window_start']).timestamp():
-                    continue
-                if config.get('window_end') and when > _date(config['window_end']).timestamp():
-                    continue
-                # Keyword gate only: research reads the full body, never a section.
-                if keywords and not _has_keyword(msg['subject'] + '\n' + msg['body'], keywords):
-                    continue
-                identity = canonical_source_id(f"gmail:{config['account_key']}:{tid}:{msg['id']}")
-                candidate = {'title': msg['subject'] or 'Meeting follow-up', 'source_ids': [identity], 'source_revision': hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(), 'source_key': config['source_key']}
-                out.append({'candidate': candidate, 'messages': [msg], 'latest_activity': int(msg['date'])})
+                senders = transcript_senders(config)
+                keywords = transcript_keywords(config)
+                for raw, msg in zip(ordered, full):
+                    when = int(msg['date']) / 1000
+                    if not sender_matches(msg['from'], senders):
+                        continue
+                    if config.get('window_start') and when < _date(config['window_start']).timestamp():
+                        continue
+                    if config.get('window_end') and when > _date(config['window_end']).timestamp():
+                        continue
+                    # Keyword gate only: research reads the full body, never a section.
+                    if keywords and not _has_keyword(msg['subject'] + '\n' + msg['body'], keywords):
+                        continue
+                    identity = canonical_source_id(f"gmail:{config['account_key']}:{tid}:{msg['id']}")
+                    candidate = {'title': msg['subject'] or 'Meeting follow-up', 'source_ids': [identity], 'source_revision': hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(), 'source_key': config['source_key']}
+                    out.append({'candidate': candidate, 'messages': [msg], 'latest_activity': int(msg['date'])})
+                continue
+            if not _mail_admits(full, ordered, config):
+                continue
+            subject = next((m['subject'] for m in full if m['subject']), '')
+            identity = canonical_source_id(f"gmail:{config['account_key']}:{tid}")
+            revision = hashlib.sha256(json.dumps(ordered, sort_keys=True).encode()).hexdigest()
+            candidate = {'title': subject or 'Mail follow-up', 'source_ids': [identity], 'source_revision': revision, 'source_key': config['source_key']}
+            out.append({'candidate': candidate, 'messages': full, 'latest_activity': int(ordered[-1]['internalDate'])})
+        except Exception:  # noqa: BLE001 - one unreadable thread is left out, never the whole page
             continue
-        if not _mail_admits(full, ordered, config):
-            continue
-        subject = next((m['subject'] for m in full if m['subject']), '')
-        identity = canonical_source_id(f"gmail:{config['account_key']}:{tid}")
-        revision = hashlib.sha256(json.dumps(ordered, sort_keys=True).encode()).hexdigest()
-        candidate = {'title': subject or 'Mail follow-up', 'source_ids': [identity], 'source_revision': revision, 'source_key': config['source_key']}
-        out.append({'candidate': candidate, 'messages': full, 'latest_activity': int(ordered[-1]['internalDate'])})
     return sorted(out, key=lambda x: x['latest_activity'])
 
 
@@ -256,9 +280,14 @@ def group_slack_seeds(messages: list[dict]) -> list[dict]:
         ts = msg.get('ts')
         if not channel or not ts or (channel, ts) in seen:
             continue
+        # Validate spelling without converting the stored timestamp; a seed that fails is left out.
+        try:
+            canonical_source_id(f'slack:workspace:{channel}:{ts}')
+            if not Decimal(str(ts)).is_finite():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
         seen.add((channel, ts))
-        # Validate spelling without converting the stored timestamp.
-        canonical_source_id(f'slack:workspace:{channel}:{ts}')
         bucket = channels.setdefault(channel, {'threaded': {}, 'toplevel': []})
         permalink = msg.get('permalink', '')
         match = re.search(r'[?&]thread_ts=([0-9]+\.[0-9]+)', permalink)
@@ -496,21 +525,72 @@ def _select_for_item(content, item):
     return content
 
 
-def _persist_items(store, stream, config, items, *, inline=False):
-    entries = []
-    for item in items:
-        if inline:
+def _item_title(item):
+    title = ' '.join(str(item.get('title') or '').split()) if isinstance(item, dict) else ''
+    return (title[:77] + '...') if len(title) > 80 else (title or 'untitled item')
+
+
+def _item_problem(store, config, item, inline):
+    """(item, canonical ids, None) or (None, None, plain reason) for one item; never raises."""
+    if not isinstance(item, dict):
+        return None, None, 'was not a readable item'
+    if inline:
+        try:
             item = inline_primary(item, store)
-        ids = [canonical_source_id(x) for x in item['source_ids']]
-        # Configured adapters must prove provider scope before this boundary.
-        prefix = f"source:{config['source_key']}:{config['account_key']}:"
-        if any((x.startswith('source:') and not x.startswith(prefix)) or (x.startswith('gmail:') and not x.startswith(f"gmail:{config['account_key']}:")) or (x.startswith('slack:') and not x.startswith(f"slack:{config['account_key']}:")) for x in ids):
-            raise UserError('candidate source account mismatch')
+        except Exception:  # noqa: BLE001 - only this item lacks text
+            return None, None, 'had no readable text'
+    raw = item.get('source_ids')
+    if not isinstance(raw, list) or not raw:
+        return None, None, 'had no source id'
+    try:
+        ids = [canonical_source_id(x) for x in raw]
+    except Exception:  # noqa: BLE001
+        return None, None, 'had an unusable source id'
+    # Configured adapters must prove provider scope before this boundary.
+    prefix = f"source:{config['source_key']}:{config['account_key']}:"
+    if any((x.startswith('source:') and not x.startswith(prefix)) or (x.startswith('gmail:') and not x.startswith(f"gmail:{config['account_key']}:")) or (x.startswith('slack:') and not x.startswith(f"slack:{config['account_key']}:")) for x in ids):
+        return None, None, 'belongs to a different account (candidate source account mismatch)'
+    return item, ids, None
+
+
+def _persist_items(store, stream, config, items, *, inline=False, skipped=None):
+    """Save items to the backlog. An unusable item is left out and named in ``skipped`` (title, reason);
+    the rest are still saved."""
+    from .core.discovery_state import content_version
+    entries, missed = [], []
+    for item in items:
+        ready, ids, reason = _item_problem(store, config, item, inline)
+        if ready is not None:
+            try:
+                content_version(ready)
+            except Exception:  # noqa: BLE001
+                ready, reason = None, 'had unreadable message times'
+        if ready is None:
+            missed.append({'title': _item_title(item), 'reason': reason})
+            continue
+        item = ready
         revision = item.get('source_revision')
         if not isinstance(revision, str) or not revision:
-            raise UserError('source activity revision required')
+            # The backlog versions items by their own content; a missing agent revision only degrades the audit trail.
+            revision = 'content:' + hashlib.sha256(json.dumps(item, sort_keys=True, default=str).encode()).hexdigest()
         entries.append({'source_ids': ids, 'source_revision': revision, 'candidate': item})
-    return store.enqueue_backlog(stream, config['source_key'], entries)
+    state = store.enqueue_backlog(stream, config['source_key'], entries)
+    missed += [{'title': _item_title({'title': x.get('title')}), 'reason': x.get('reason') or 'could not be saved'}
+               for x in (state.get('skipped') or []) if isinstance(x, dict)]
+    if skipped is not None:
+        skipped.extend(missed)
+    return state
+
+
+def _skip_gap(missed):
+    """One plain gap line naming items that were left out."""
+    if not missed:
+        return None
+    if len(missed) == 1:
+        x = missed[0]
+        return ("'%s' %s and was skipped" % (x['title'], x['reason']))[:160]
+    names = ', '.join("'%s'" % x['title'] for x in missed[:3]) + (' and others' if len(missed) > 3 else '')
+    return ('%d items were skipped (no readable text or no usable source id): %s' % (len(missed), names))[:160]
 
 
 class SourceAdapter:
@@ -545,6 +625,7 @@ class SourceAdapter:
         status, error, exhausted, primary_partial = 'partial', '', False, []
         screened = list(prior.get('screened', []))
         filtered = copy.deepcopy(prior.get('filtered') or {'messages': 0, 'skipped': [], 'context_only': []})
+        missed = []  # items left out one by one; the rest of each page is still saved
         while True:
             try:
                 read_started = datetime.now(timezone.utc).isoformat()
@@ -564,10 +645,10 @@ class SourceAdapter:
                 kept, dropped = screen_items(page['items'], me)
                 kept, skipped = _apply_user_filters(kept, self.config, filters, filtered)
                 dropped += skipped
-                state = _persist_items(self.store, stream, self.config, kept)
+                state = _persist_items(self.store, stream, self.config, kept, skipped=missed)
                 if dropped:
                     screened += record_screened(self.store, stream, self.config['source_key'], dropped,
-                                                lambda xs: _persist_items(self.store, stream, self.config, xs))
+                                                lambda xs: _persist_items(self.store, stream, self.config, xs, skipped=missed))
                     state = self.store.source_state(stream, self.config['source_key'])
                 ids = [x['backlog_id'] for x in state['backlog']]
                 page_hash = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
@@ -583,7 +664,8 @@ class SourceAdapter:
                 next_cursor = page['next_cursor']
                 if page['pagination_exhausted'] is True and next_cursor is None:
                     exhausted = True
-                    partial = (page.get('collection') or {}).get('partial')
+                    partial = list((page.get('collection') or {}).get('partial') or [])
+                    partial += ["item skipped: '%s' (%s)" % (x['title'], x['reason']) for x in missed]
                     if partial:
                         # Every seed page was exhausted; only per-thread primary
                         # context was truncated or skipped. The source reads one
@@ -606,6 +688,7 @@ class SourceAdapter:
                 error, exhausted, primary_partial = str(exc)[:500], False, []
                 status = 'partial' if receipts else 'failed'
                 break
+        primary_partial += [x for x in ("item skipped: '%s' (%s)" % (m['title'], m['reason']) for m in missed) if x not in primary_partial]
         receipt = {'config_revision': hashlib.sha256(json.dumps(self.config, sort_keys=True).encode()).hexdigest(), 'covered_intervals': [[start, end]] if exhausted else [], 'status': status, 'verification': 'adapter_verified', 'account_key': self.config['account_key'], 'scope': self.config['scope'], 'start': start, 'end': end, 'pagination_exhausted': exhausted, 'continuation': cursor, 'pages': receipts, 'backlog_ids': ids, 'error': error}
         if primary_partial: receipt['primary_partial'] = primary_partial
         if screened: receipt['screened'] = screened
@@ -644,13 +727,20 @@ def collect_attested(store, stream, config, envelope, filters=None, me=None, emp
     supplied, more = (envelope.get('items'), False) if envelope.get('items') else envelope_path_page(envelope, store)
     items, screened = screen_items(supplied, me)
     filtered = {'messages': 0, 'skipped': [], 'context_only': []}
+    missed = []
     if (filters or {}).get('rules'):
         # Rules read the item's own messages, so file pointers are inlined first.
-        items = [inline_primary(item, store) for item in items]
-        items, skipped = _apply_user_filters(items, config, filters, filtered)
+        # One item without readable text is skipped and named; the others are still read.
+        inlined = []
+        for item in items:
+            try:
+                inlined.append(inline_primary(item, store))
+            except Exception:  # noqa: BLE001 - fail open per item
+                missed.append({'title': _item_title(item), 'reason': 'had no readable text'})
+        items, skipped = _apply_user_filters(inlined, config, filters, filtered)
         screened = list(screened) + skipped
-    state = _persist_items(store, stream, config, items, inline=True)
-    screened = record_screened(store, stream, config['source_key'], screened, lambda xs: _persist_items(store, stream, config, xs))
+    state = _persist_items(store, stream, config, items, inline=True, skipped=missed)
+    screened = record_screened(store, stream, config['source_key'], screened, lambda xs: _persist_items(store, stream, config, xs, skipped=missed))
     state = store.source_state(stream, config['source_key']) if screened else state
     receipt = {k: envelope.get(k) for k in ('status', 'start', 'end', 'pagination_exhausted', 'continuation', 'error')}
     if screened: receipt['screened'] = screened
@@ -664,6 +754,8 @@ def collect_attested(store, stream, config, envelope, filters=None, me=None, emp
         receipt['gaps'] = (['only the first page was read; the rest is read next run'] + list(receipt.get('gaps') or []))[:3]
     if empty_gap and not supplied:
         receipt['gaps'] = ([empty_gap] + [g for g in receipt.get('gaps') or [] if g != empty_gap])[:3]
+    if missed:
+        receipt['gaps'] = ([_skip_gap(missed)] + list(receipt.get('gaps') or []))[:3]
     receipt.update(verification='agent_attested', backlog_ids=[x['backlog_id'] for x in state['backlog']], account_key=config['account_key'],
                    items_received=len(supplied))
     store.record_coverage(stream, config['source_key'], receipt)

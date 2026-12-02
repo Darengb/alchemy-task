@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from .core.discovery_identity import UserError
+from .core.discovery_identity import UserError, canonical_source_id
 from .core.discovery_state import atomic_json
 from .discovery_sources import (QuotaReader, load_snapshot, publish_snapshot, transcript_keywords, transcript_senders,
                                 normalize_mail_threads, validate_source_config,
@@ -68,11 +68,27 @@ def _usable_thread(thread):
         isinstance(m, dict) and m.get('id') and 'internalDate' in m and isinstance(m.get('payload'), dict) for m in msgs)
 
 
+def _readable_message(msg):
+    """A message with an id, a payload and a numeric date; anything else is left out of its thread."""
+    if not isinstance(msg, dict) or not msg.get('id') or not isinstance(msg.get('payload'), dict):
+        return False
+    try:
+        int(str(msg.get('internalDate')))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _copy_rank(msg):
+    return (int(str(msg['internalDate'])), len(json.dumps(msg, sort_keys=True, default=str)))
+
+
 def _thread_title(threads):
     for thread in threads:
         for msg in (thread.get('messages') or []) if isinstance(thread, dict) else []:
-            for h in ((msg.get('payload') or {}).get('headers') or []) if isinstance(msg, dict) else []:
-                if str(h.get('name', '')).lower() == 'subject' and str(h.get('value', '')).strip():
+            payload = msg.get('payload') if isinstance(msg, dict) else None
+            for h in (payload.get('headers') or []) if isinstance(payload, dict) else []:
+                if isinstance(h, dict) and str(h.get('name', '')).lower() == 'subject' and str(h.get('value', '')).strip():
                     return ' '.join(str(h['value']).split())[:80]
     return ''
 
@@ -144,6 +160,10 @@ def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, rea
             if not exhausted and any(p.get('branch', 0) == branch_key and p['next_cursor'] == page['next_cursor'] for p in state['pages']):
                 raise UserError('repeated raw continuation')
             state['items'].extend(page['items'])
+            listed = (page.get('collection') or {}).get('partial') if isinstance(page.get('collection'), dict) else None
+            if isinstance(listed, list) and kind != 'slack':
+                # Items the reader binding left out of this page (see _read_page) are named, not lost.
+                state['partial'] = list(state.get('partial') or []) + [str(x) for x in listed if str(x) not in (state.get('partial') or [])]
             state['pages'].append({'branch': branch_key, 'cursor': request_cursor, 'next_cursor': page['next_cursor'], 'sha256': _hash(page), 'count': len(page['items'])})
             state['cursor'], state['listed'] = page['next_cursor'], exhausted
             if kind == 'slack' and exhausted and branch_key + 1 < len(queries):
@@ -158,59 +178,88 @@ def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, rea
         # Gather unique threads and message identities BEFORE sender/report
         # admission. Full thread references can repeat across search pages.
         refs, direct_messages = {}, {}
-        for item in state['items']:
-            tid = item.get('id') if 'messages' in item else item.get('threadId')
+        partial = list(state.get('partial') or [])
+        direct_notes = []
+        for n, item in enumerate(state['items'], 1):
+            tid = (item.get('id') if 'messages' in item else item.get('threadId')) if isinstance(item, dict) else None
             if not tid:
-                raise UserError('mail raw item lacks real thread identity')
+                # One raw item without a thread id is left out and named; the rest are still read.
+                note = 'item %d skipped: %s (no thread id)' % (n, ' '.join(str((item.get('title') if isinstance(item, dict) else '') or _thread_title([item]) or 'untitled message').split())[:80])
+                if note not in partial:
+                    partial.append(note)
+                continue
             # Standalone transcript scanners acquire full messages rather than
             # full historical threads. Do not upgrade these to mailbox snapshots.
             if kind == 'transcript' and 'payload' in item:
-                _complete_thread({'id':tid,'messages':[item],'complete':True})
+                try:
+                    _complete_thread({'id':tid,'messages':[item],'complete':True})
+                except UserError:
+                    direct_notes.append('message %s skipped: %s' % (tid, _thread_title([{'messages': [item]}]) or tid))
+                    continue
                 direct_messages.setdefault(tid, []).append(item)
                 continue
             refs.setdefault(tid, []).append(item)
-        partial = list(state.get('partial') or [])
         for tid in sorted(refs):
             if tid in state['threads']:
                 continue
-            full = [t for t in refs[tid] if 'messages' in t and t.get('complete') is True and not t.get('truncated')]
-            shortened = False
-            if not full:
-                try:
-                    if read_thread is None:
-                        raise UserError('unexpanded mail thread requires approved read_thread')
-                    result = invoke(read_thread, actual, start, end, tid)
-                    _validate(result, frozen, start, end)
-                    if not _pagination(result):
-                        raise UserError('mail thread pagination incomplete')
-                    full = result['items']
-                    if len(full) != 1 or full[0].get('id') != tid:
-                        raise UserError('mail thread identity mismatch')
-                except Exception:  # noqa: BLE001 - fail open per thread: one thread never fails the source
-                    # Use what the reader sent (a long thread it shortened), or skip just this thread; the
-                    # digest names it under Needs attention either way.
-                    usable = [t for t in refs[tid] if _usable_thread(t)]
-                    title = _thread_title(refs[tid]) or tid
-                    if not usable:
-                        partial.append('thread %s skipped: %s' % (tid, title))
-                        state['partial'] = partial
-                        atomic_json(pending, state)
-                        continue
-                    full, shortened = usable[:1], True
-                    partial.append('thread %s skipped: %s (too long to read in full)' % (tid, title))
-            for thread in full:
+            title = _thread_title(refs[tid]) or tid
+            try:
+                full = [t for t in refs[tid] if 'messages' in t and t.get('complete') is True and not t.get('truncated')]
+                shortened = False
+                if not full:
+                    try:
+                        if read_thread is None:
+                            raise UserError('unexpanded mail thread requires approved read_thread')
+                        result = invoke(read_thread, actual, start, end, tid)
+                        _validate(result, frozen, start, end)
+                        if not _pagination(result):
+                            raise UserError('mail thread pagination incomplete')
+                        full = result['items']
+                        if len(full) != 1 or full[0].get('id') != tid:
+                            raise UserError('mail thread identity mismatch')
+                    except Exception:  # noqa: BLE001 - fail open per thread: one thread never fails the source
+                        # Use what the reader sent (a long thread it shortened), or skip just this thread; the
+                        # digest names it under Needs attention either way.
+                        usable = [t for t in refs[tid] if _usable_thread(t)]
+                        if not usable:
+                            partial.append('thread %s skipped: %s' % (tid, title))
+                            state['partial'] = partial
+                            atomic_json(pending, state)
+                            continue
+                        full, shortened = usable[:1], True
+                        partial.append('thread %s skipped: %s (too long to read in full)' % (tid, title))
                 if not shortened:
-                    _complete_thread(thread)
-            # Pure normalizer dedupes message IDs, and rejects contradictory
-            # bodies. Save raw union so snapshot also includes service notes.
-            messages = {}
-            for thread in full:
-                for msg in thread['messages']:
-                    mid = msg['id']
-                    if mid in messages and messages[mid] != msg:
-                        raise UserError('contradictory full message snapshot')
-                    messages[mid] = msg
-            state['threads'][tid] = {'id': tid, 'messages': sorted(messages.values(), key=lambda m: int(m['internalDate']))}
+                    try:
+                        for thread in full:
+                            _complete_thread(thread)
+                    except UserError:
+                        partial.append('thread %s skipped: %s (too long to read in full)' % (tid, title))
+                # Pure normalizer dedupes message IDs. Unreadable messages are left out; of two different
+                # copies of one message the later (then longer) one is kept. Save raw union so snapshot
+                # also includes service notes.
+                messages, dropped, conflict = {}, 0, False
+                for thread in full:
+                    for msg in (thread.get('messages') if isinstance(thread, dict) else None) or []:
+                        if not _readable_message(msg):
+                            dropped += 1
+                            continue
+                        mid = msg['id']
+                        if mid in messages and messages[mid] != msg:
+                            conflict = True
+                            msg = max(messages[mid], msg, key=_copy_rank)
+                        messages[mid] = msg
+                if not messages:
+                    partial.append('thread %s skipped: %s' % (tid, title))
+                    state['partial'] = partial
+                    atomic_json(pending, state)
+                    continue
+                if dropped:
+                    partial.append('thread %s skipped: %s (%d message%s could not be read)' % (tid, title, dropped, '' if dropped == 1 else 's'))
+                if conflict:
+                    partial.append('thread %s: conflicting copies, used the latest' % tid)
+                state['threads'][tid] = {'id': tid, 'messages': sorted(messages.values(), key=lambda m: int(m['internalDate']))}
+            except Exception:  # noqa: BLE001 - fail open per thread
+                partial.append('thread %s skipped: %s' % (tid, title))
             state['partial'] = partial
             atomic_json(pending, state)
         threads = list(state['threads'].values())
@@ -231,6 +280,7 @@ def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, rea
             # A transcript source only reports threads it actually admitted; the mailbox source reports the rest.
             admitted = {str(s).rsplit(':', 1)[-1] for i in result['items'] for s in i.get('source_ids') or []}
             notes = [n for n in notes if n.split(' ', 2)[1] in admitted]
+        notes += direct_notes
         if notes:
             result['collection'] = {**(result.get('collection') or {}), 'partial': notes}
         return result
@@ -247,26 +297,39 @@ class _SlackThreadError(UserError):
     """Content defect confined to one primary thread or cluster."""
 
 
+# Reader errors that are configuration or authority problems, never one thread's content.
+_STRICT_READ_ERRORS = ('mismatch', 'identity selector', 'identity authority', 'binding required', 'capability probe')
+
+
 def _slack_page(config, start, end, seeds, read_replies):
     # Daily date padding is only a search optimization. Exact inclusive seed
     # admission happens before the source 1800s channel clustering recipe.
     low, high = Decimal(str(_date(start).timestamp())), Decimal(str(_date(end).timestamp()))
-    for seed in seeds:
-        if not seed.get('ts') or not ((seed.get('channel') or {}).get('id') or seed.get('channel_id')):
-            raise UserError('Slack raw search match lacks real message identity')
-    exact = [m for m in seeds if low <= Decimal(m['ts']) <= high]
+    blocks, partial = [], []
+    truncated = set()
+    usable = []
+    for n, seed in enumerate(seeds, 1):
+        # A search match without a real channel and timestamp is left out and named; the rest are read.
+        try:
+            channel = (seed.get('channel') or {}).get('id') or seed.get('channel_id')
+            if not seed.get('ts') or not channel or not Decimal(str(seed['ts'])).is_finite():
+                raise ValueError
+            canonical_source_id(f"slack:workspace:{channel}:{seed['ts']}")
+        except Exception:  # noqa: BLE001 - fail open per seed
+            text = ' '.join(str(seed.get('text') or '').split())[:60] if isinstance(seed, dict) else ''
+            partial.append(f"Slack message {n} skipped: {text or 'untitled message'} (no usable message id)")
+            continue
+        usable.append(seed)
+    exact = [m for m in usable if low <= Decimal(str(m['ts'])) <= high]
     seed_messages = {}
     for message in exact:
         channel = (message.get('channel') or {}).get('id') or message.get('channel_id')
         key = (channel, message['ts'])
         previous = seed_messages.get(key, {})
-        old, new = previous.get('text', ''), message.get('text', '')
-        if old and new and old != new and not old.startswith(new) and not new.startswith(old):
-            raise UserError('contradictory Slack seed message content')
+        old, new = str(previous.get('text') or ''), str(message.get('text') or '')
+        # Two different texts for one message: keep the longer, as merged primary messages do.
         seed_messages[key] = {**previous, **message, 'text':old if len(old)>len(new) else new}
     groups = group_slack_seeds(list(seed_messages.values()))
-    blocks, partial = [], []
-    truncated = set()
 
     def acquire(request, *, counted=False):
         if read_replies is None:
@@ -275,16 +338,29 @@ def _slack_page(config, start, end, seeds, read_replies):
             page = read_replies(copy.deepcopy(config), start, end, request)
         except UserError as exc:
             # Source slack_daily_followups.py:364-367 skips a thread whose fetch
-            # fails at the provider. Contract violations still fail the source.
+            # fails at the provider. Selector authority and scope stay strict;
+            # any other read problem skips only this thread.
             if (exc.details or {}).get('provider_error'):
                 raise _SlackThreadError('provider error ' + exc.details['provider_error']) from exc
-            raise
-        _validate(page, config, start, end)
+            if any(marker in str(exc) for marker in _STRICT_READ_ERRORS):
+                raise
+            raise _SlackThreadError(str(exc)[:120] or 'read failed') from exc
+        try:
+            _validate(page, config, start, end)
+        except UserError as exc:
+            if 'mismatch' in str(exc):
+                raise  # account, scope or window mismatch fails the source
+            raise _SlackThreadError(str(exc)) from exc
         if counted:
             # Count-limited neighbor context is NOT global history exhaustion.
             if page.get('recipe_complete') is not True:
-                raise UserError('Slack counted context recipe incomplete')
-        elif not _pagination(page):
+                raise _SlackThreadError('Slack counted context recipe incomplete')
+        else:
+            try:
+                exhausted = _pagination(page)
+            except UserError as exc:
+                raise _SlackThreadError(str(exc)) from exc
+        if not counted and not exhausted:
             # Source reads one 200-limit page and keeps sibling threads. The
             # unexhausted primary is kept, flagged and reported as partial.
             truncated.add((request['channel'], request.get('ts') or request.get('oldest')))
@@ -345,8 +421,10 @@ def _slack_page(config, start, end, seeds, read_replies):
             if (cid, anchor) in truncated:
                 item.update(partial=True, partial_reason='primary conversation has more messages than one provider page')
             blocks.append({'channel_id':cid,'signature':signature,'item':item})
-        except _SlackThreadError as exc:
-            partial.append(f"Slack {group['kind']} {cid}:{anchor} skipped: {exc}")
+        except Exception as exc:  # noqa: BLE001 - one bad thread is skipped and named
+            if isinstance(exc, UserError) and not isinstance(exc, _SlackThreadError):
+                raise  # scope, authority and configuration problems stay strict
+            partial.append(f"Slack {group['kind']} {cid}:{anchor} skipped: {str(exc)[:120] or type(exc).__name__}")
     collection = {'coverage':'all approved seed queries plus finite primary recipe; not whole-channel history'}
     if partial: collection['partial'] = partial
     return _envelope(config,start,end,[b['item'] for b in blocks],next_cursor=None,pagination_exhausted=True,

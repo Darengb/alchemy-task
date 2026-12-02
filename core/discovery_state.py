@@ -10,6 +10,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -70,15 +71,27 @@ PENDING_BACKLOG = frozenset({'queued', 'deferred', 'selected'})
 _ENVELOPE_FIELDS = frozenset({'source_revision', 'source_key', 'agent_source_revision'})
 
 
+_EPOCH_MIN, _EPOCH_MAX = -62135596800.0, 253402300799.0  # years 1 to 9999
+
+
+def _epoch_number(value: float) -> float | None:
+    """Epoch seconds from a provider number: milliseconds (Gmail internalDate) when above 1e11; odd values are None."""
+    if not math.isfinite(value):
+        return None
+    if abs(value) > 1e11:
+        value /= 1000
+    return value if _EPOCH_MIN <= value <= _EPOCH_MAX else None
+
+
 def _message_epoch(value: Any) -> float | None:
     """Provider message time as epoch seconds: ISO 8601 or a numeric timestamp string."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        return _epoch_number(float(value))
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
     try:
-        return float(text)
+        return _epoch_number(float(text))
     except ValueError:
         pass
     try:
@@ -1714,11 +1727,19 @@ class DiscoveryStore:
         """
         with self._lock('source:' + _name(stream) + ':' + _name(source)):
             state = self.source_state(stream, source)
+            skipped = []
             for supplied in entries:
-                sources = sorted(set(canonical_source_id(x) for x in supplied['source_ids']))
-                if not sources or not isinstance(supplied.get('source_revision'), str):
-                    raise UserError('backlog requires stable sources and revision')
-                version = content_version(supplied.get('candidate', supplied))
+                # One unusable entry is skipped and returned under 'skipped'; the others are still saved.
+                try:
+                    sources = sorted(set(canonical_source_id(x) for x in supplied['source_ids']))
+                    if not sources or not isinstance(supplied.get('source_revision'), str):
+                        raise UserError('backlog requires stable sources and revision')
+                    version = content_version(supplied.get('candidate', supplied))
+                except Exception as exc:  # noqa: BLE001 - fail open per item
+                    candidate = supplied.get('candidate') if isinstance(supplied, dict) else None
+                    title = candidate.get('title') if isinstance(candidate, dict) else None
+                    skipped.append({'title': str(title or 'untitled item'), 'reason': str(exc) or type(exc).__name__})
+                    continue
                 revision = version['revision']
                 thread = [x for x in state['backlog'] if x['source_ids'] == sources]
                 if any(revision in _entry_revisions(x) for x in thread):
@@ -1749,7 +1770,7 @@ class DiscoveryStore:
                     continue
                 state['backlog'].append({**record, 'backlog_id': bid, 'status': 'queued', 'revisions': [revision]})
             atomic_json(self._source_path(stream, source), state)
-            return state
+            return {**state, 'skipped': skipped} if skipped else state
 
     def drop_stale_pending(self, stream: str, source: str) -> list[str]:
         """Resolve waiting items whose thread was already researched with no newer messages.
