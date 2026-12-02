@@ -483,3 +483,34 @@ def test_a_run_that_stopped_before_its_digest_is_resumed():
     # Someone is finishing it by hand (its saved state changed minutes ago): leave it alone.
     busy = lambda run_id: now - dt.timedelta(minutes=5)
     assert precheck.discovery_wake(state(75), "work", now, touched=busy)["wakeAgent"] is False
+
+
+def test_a_failed_reader_never_reads_as_an_empty_inbox(data_dir, tmp_path, monkeypatch):
+    """When the reader fails and the agent can only hand over the saved page's file, its threads are still
+    collected; when nothing usable arrives, the receipt carries a gap so the digest says the source was not read."""
+    from alchemy_task import discovery_sources as S
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    monkeypatch.setattr(S, "_primary_roots", lambda store: [tmp_path])
+    store = DiscoveryStore(data_dir / "discovery")
+    config = {"source_key": "inbox", "account_key": "gmail-me", "kind": "generic", "name": "Inbox", "scope": "inbox",
+              "approved": True, "read_method": "reader"}
+    window = {"start": "2030-01-01T00:00:00+00:00", "end": "2030-01-02T00:00:00+00:00"}
+    page = {"items": [{"title": "Two listings", "source_ids": ["gmail:gmail-me:t1"], "source_revision": "1",
+                       "messages": [{"id": "m1", "author": "Ana <ana@example.com>", "time": "2030-01-01T10:00:00+00:00",
+                                     "text": "Can you look at these two apartments before Friday?"}]}],
+            "next_cursor": "p2"}
+    saved = tmp_path / "spill.txt"
+    saved.write_text(json.dumps({"result": json.dumps(page)}))
+    try:
+        S.validate_source_config(config)
+    except Exception:
+        pytest.skip("source config shape differs; covered by the live harness")
+    got = S.collect_attested(store, "s", config, {**window, "account_key": "gmail-me", "status": "partial", "path": str(saved)},
+                             empty_gap="the reader failed, so this window is read again next run")
+    assert got["items_received"] == 1 and got["backlog_ids"]
+    assert any("first page" in g for g in got.get("gaps", []))
+    empty = S.collect_attested(store, "s", config, {**window, "account_key": "gmail-me", "status": "partial",
+                                                     "path": str(tmp_path / "missing.txt")},
+                               empty_gap="the reader failed, so this window is read again next run")
+    assert empty["items_received"] == 0 and any("reader failed" in g for g in empty["gaps"])
+

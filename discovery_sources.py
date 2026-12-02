@@ -365,6 +365,44 @@ def _pointer(item):
     return None, None
 
 
+ENVELOPE_PATH_MAX_BYTES = 20 * 1024 * 1024
+
+
+def envelope_path_items(envelope, store=None):
+    return envelope_path_page(envelope, store)[0]
+
+
+def envelope_path_page(envelope, store=None):
+    """Items from a reader page the agent saved instead of copying it into the envelope.
+
+    When a reader's answer is too large to copy, Hermes saves it to a file in its cache and the agent can
+    only pass that file's path. Accept a JSON page there (`{items: [...]}`, also wrapped as
+    `{"result": "<json>"}` the way MCP results arrive). Only files under the Hermes cache or this plugin's
+    data are read. Returns (items, more): more is True when the page says further pages exist. Anything
+    unreadable returns no items; the caller reports the gap instead of failing."""
+    value = envelope.get('path') or envelope.get('items_path')
+    if not isinstance(value, str) or not value.strip():
+        return [], False
+    try:
+        path = Path(value).resolve(strict=True)
+        if not any(path.is_relative_to(r) for r in _primary_roots(store)) or not path.is_file() \
+                or path.stat().st_size > ENVELOPE_PATH_MAX_BYTES:
+            return [], False
+        content = path.read_text(encoding='utf-8', errors='replace')
+        start = content.find('{')  # tolerate a short wrapper line before the JSON
+        page = json.loads(content[start:]) if start >= 0 else None
+        for _ in range(2):
+            if isinstance(page, dict) and isinstance(page.get('result'), str):
+                page = json.loads(page['result'])
+        items = page.get('items') if isinstance(page, dict) else None
+        if not isinstance(items, list):
+            return [], False
+        more = bool(page.get('next_cursor')) or page.get('pagination_exhausted') is False
+        return [i for i in items if isinstance(i, dict)], more
+    except (OSError, ValueError):
+        return [], False
+
+
 def inline_primary(item, store=None):
     """Return a copy of item that carries its full primary text in the run.
 
@@ -595,7 +633,7 @@ def _apply_user_filters(items, config, filters, summary):
     return kept, skipped
 
 
-def collect_attested(store, stream, config, envelope, filters=None, me=None):
+def collect_attested(store, stream, config, envelope, filters=None, me=None, empty_gap=None):
     validate_source_config(config)
     if envelope.get('account_key') != config['account_key']:
         raise UserError('attested account mismatch')
@@ -603,7 +641,8 @@ def collect_attested(store, stream, config, envelope, filters=None, me=None):
         raise UserError('source window must increase')
     # Calendar notices, auto-replies, bulk mail, bot threads and parent exclusions are saved as excluded, never researched.
     from .core.screening import screen_items, record_screened
-    items, screened = screen_items(envelope.get('items', []), me)
+    supplied, more = (envelope.get('items'), False) if envelope.get('items') else envelope_path_page(envelope, store)
+    items, screened = screen_items(supplied, me)
     filtered = {'messages': 0, 'skipped': [], 'context_only': []}
     if (filters or {}).get('rules'):
         # Rules read the item's own messages, so file pointers are inlined first.
@@ -621,7 +660,12 @@ def collect_attested(store, stream, config, envelope, filters=None, me=None):
     if isinstance(gaps, list):
         from .core.digest_text import first_sentence
         receipt['gaps'] = [first_sentence(' '.join(str(g).split()))[:120] for g in gaps if str(g).strip()][:3]
-    receipt.update(verification='agent_attested', backlog_ids=[x['backlog_id'] for x in state['backlog']], account_key=config['account_key'])
+    if more:
+        receipt['gaps'] = (['only the first page was read; the rest is read next run'] + list(receipt.get('gaps') or []))[:3]
+    if empty_gap and not supplied:
+        receipt['gaps'] = ([empty_gap] + [g for g in receipt.get('gaps') or [] if g != empty_gap])[:3]
+    receipt.update(verification='agent_attested', backlog_ids=[x['backlog_id'] for x in state['backlog']], account_key=config['account_key'],
+                   items_received=len(supplied))
     store.record_coverage(stream, config['source_key'], receipt)
     return receipt
 
