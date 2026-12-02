@@ -323,6 +323,8 @@
       meta: () => call("GET", "/meta"),
       tasks: (from, to, { area, includeDone = true } = {}) => call("GET", "/tasks" + qs({ from, to, area, include_done: includeDone })),
       overdue: ({ area } = {}) => call("GET", "/overdue" + qs({ area })),
+      // Title search across every task, open first.
+      search: (q, { limit } = {}) => call("GET", "/search" + qs({ q, limit })),
       task: (id) => call("GET", `/tasks/${enc(id)}`),
       patch: (id, changes) => call("PATCH", `/tasks/${enc(id)}`, changes),
       complete: (id) => call("POST", `/tasks/${enc(id)}/complete`, {}),
@@ -574,6 +576,7 @@
     chevD: "M6 9l6 6 6-6",
     gear: "M12 15.2a3.2 3.2 0 100-6.4 3.2 3.2 0 000 6.4z M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z",
     x: "M6 6l12 12M18 6L6 18",
+    search: "M11 18a7 7 0 100-14 7 7 0 000 14z M20 20l-4.2-4.2",
     plus: "M12 5v14M5 12h14",
     more: "M5 12h.01M12 12h.01M19 12h.01",
     cal: "M7 3v3M17 3v3M4 9h16M5 5h14a1 1 0 011 1v13a1 1 0 01-1 1H5a1 1 0 01-1-1V6a1 1 0 011-1z",
@@ -3250,6 +3253,117 @@
     );
   }
 
+  // ui/src/search.jsx
+  var DEBOUNCE_MS = 160;
+  function TaskSearch({ api, today, open, onOpenChange, onPick, narrow }) {
+    const [query, setQuery] = react_dashboard_default.useState("");
+    const [state, setState] = react_dashboard_default.useState({ q: "", tasks: [], count: 0, loading: false, error: null });
+    const [active, setActive] = react_dashboard_default.useState(0);
+    const input = react_dashboard_default.useRef(null);
+    const box = react_dashboard_default.useRef(null);
+    react_dashboard_default.useEffect(() => {
+      const key = (e) => {
+        if (open || e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+        e.preventDefault();
+        onOpenChange(true);
+      };
+      window.addEventListener("keydown", key);
+      return () => window.removeEventListener("keydown", key);
+    }, [open, onOpenChange]);
+    react_dashboard_default.useEffect(() => {
+      if (open && input.current) input.current.focus();
+    }, [open]);
+    react_dashboard_default.useEffect(() => {
+      if (!open) return void 0;
+      const away = (e) => {
+        if (box.current && !box.current.contains(e.target)) close();
+      };
+      document.addEventListener("pointerdown", away);
+      return () => document.removeEventListener("pointerdown", away);
+    });
+    react_dashboard_default.useEffect(() => {
+      const q2 = query.trim();
+      if (!q2) {
+        setState({ q: "", tasks: [], count: 0, loading: false, error: null });
+        return void 0;
+      }
+      let live = true;
+      setState((s) => ({ ...s, loading: true }));
+      const timer = setTimeout(() => {
+        api.search(q2).then((res) => {
+          if (!live) return;
+          setState({ q: q2, tasks: res.tasks || [], count: res.count || 0, loading: false, error: null });
+          setActive(0);
+        }, (err) => {
+          if (live) setState({ q: q2, tasks: [], count: 0, loading: false, error: err });
+        });
+      }, DEBOUNCE_MS);
+      return () => {
+        live = false;
+        clearTimeout(timer);
+      };
+    }, [query, api]);
+    function close() {
+      setQuery("");
+      onOpenChange(false);
+    }
+    function pick(task) {
+      onPick(task.task_id);
+      close();
+    }
+    function onKey(e) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActive((i) => Math.min(i + 1, state.tasks.length - 1));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActive((i) => Math.max(i - 1, 0));
+      } else if (e.key === "Enter" && state.tasks[active]) {
+        e.preventDefault();
+        pick(state.tasks[active]);
+      }
+    }
+    if (!open) return /* @__PURE__ */ react_dashboard_default.createElement(IconButton, { icon: "search", label: "Search tasks", onClick: () => onOpenChange(true) });
+    const q = query.trim();
+    return /* @__PURE__ */ react_dashboard_default.createElement("div", { ref: box, className: cx("at-search", narrow && "is-narrow") }, /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-search-bar" }, /* @__PURE__ */ react_dashboard_default.createElement(Icon, { name: "search", size: 15 }), /* @__PURE__ */ react_dashboard_default.createElement(
+      "input",
+      {
+        ref: input,
+        className: "at-search-input",
+        type: "search",
+        value: query,
+        placeholder: "Search task titles",
+        "aria-label": "Search task titles",
+        enterKeyHint: "search",
+        autoComplete: "off",
+        spellCheck: false,
+        onChange: (e) => setQuery(e.target.value),
+        onKeyDown: onKey
+      }
+    ), state.loading ? /* @__PURE__ */ react_dashboard_default.createElement(Spinner, { size: 12 }) : null, /* @__PURE__ */ react_dashboard_default.createElement(IconButton, { icon: "x", label: "Close search", size: 14, onClick: close })), q ? /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-search-results", role: "listbox", "aria-label": "Matching tasks" }, state.error ? /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-search-note" }, describeError(state.error)) : null, !state.error && !state.loading && state.q === q && !state.tasks.length ? /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-search-note" }, "No task titles match.") : null, state.tasks.map((t, i) => {
+      const closed = t.status === "done" || t.status === "cancelled";
+      return /* @__PURE__ */ react_dashboard_default.createElement(
+        "button",
+        {
+          key: t.task_id,
+          type: "button",
+          role: "option",
+          "aria-selected": i === active,
+          className: cx("at-search-item", i === active && "is-active", closed && "is-closed"),
+          onMouseEnter: () => setActive(i),
+          onClick: () => pick(t)
+        },
+        /* @__PURE__ */ react_dashboard_default.createElement(AreaDot, { area: t.area }),
+        /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-search-title" }, t.title),
+        /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-search-meta" }, closed ? t.status === "done" ? "Done" : "Cancelled" : t.date ? relativeDay(t.date, today) : "")
+      );
+    }), state.count > state.tasks.length ? /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-search-note" }, "Showing ", state.tasks.length, " of ", state.count, ". Type more to narrow it down.") : null) : null);
+  }
+
   // ui/src/App.jsx
   var NARROW = 720;
   var POLL_MS = 3e4;
@@ -3270,6 +3384,7 @@
     const [tab, setTab] = react_dashboard_default.useState(initialView === "discovery" ? "discovery" : "tasks");
     const [settingsOpen, setSettingsOpen] = react_dashboard_default.useState(initialView === "settings");
     const [selectedId, setSelectedId] = react_dashboard_default.useState(null);
+    const [searchOpen, setSearchOpen] = react_dashboard_default.useState(false);
     const [prefsRaw, setPrefsRaw] = usePref("prefs", { view: null, area: "", hideDone: false });
     const prefs = prefsRaw;
     const setPrefs = react_dashboard_default.useCallback((p) => setPrefsRaw((cur) => ({ ...cur, ...p })), [setPrefsRaw]);
@@ -3505,7 +3620,23 @@
         );
       }
       if (settingsOnly) return /* @__PURE__ */ react_dashboard_default.createElement(SettingsPanel, { inline: true, narrow });
-      return /* @__PURE__ */ react_dashboard_default.createElement(react_dashboard_default.Fragment, null, /* @__PURE__ */ react_dashboard_default.createElement("nav", { className: "at-appbar" }, narrow ? null : /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-brand" }, /* @__PURE__ */ react_dashboard_default.createElement(BrandMark, { size: 20 }), "Alchemy Task"), /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-tabs", role: "tablist" }, /* @__PURE__ */ react_dashboard_default.createElement("button", { type: "button", role: "tab", "aria-selected": tab === "tasks", className: cx("at-tab", tab === "tasks" && "is-on"), onClick: () => setTab("tasks") }, "Tasks"), /* @__PURE__ */ react_dashboard_default.createElement("button", { type: "button", role: "tab", "aria-selected": tab === "discovery", className: cx("at-tab", tab === "discovery" && "is-on"), onClick: () => setTab("discovery") }, "Discovery", pending ? /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-badge-dot" }, pending) : null)), /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-flex" }), busy ? /* @__PURE__ */ react_dashboard_default.createElement(Spinner, { size: 12 }) : null, /* @__PURE__ */ react_dashboard_default.createElement(IconButton, { icon: "gear", label: "Settings", className: cx(settingsOpen && "is-on"), onClick: () => {
+      return /* @__PURE__ */ react_dashboard_default.createElement(react_dashboard_default.Fragment, null, /* @__PURE__ */ react_dashboard_default.createElement("nav", { className: cx("at-appbar", searchOpen && "is-searching") }, narrow ? null : /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-brand" }, /* @__PURE__ */ react_dashboard_default.createElement(BrandMark, { size: 20 }), "Alchemy Task"), narrow && searchOpen ? null : /* @__PURE__ */ react_dashboard_default.createElement("div", { className: "at-tabs", role: "tablist" }, /* @__PURE__ */ react_dashboard_default.createElement("button", { type: "button", role: "tab", "aria-selected": tab === "tasks", className: cx("at-tab", tab === "tasks" && "is-on"), onClick: () => setTab("tasks") }, "Tasks"), /* @__PURE__ */ react_dashboard_default.createElement("button", { type: "button", role: "tab", "aria-selected": tab === "discovery", className: cx("at-tab", tab === "discovery" && "is-on"), onClick: () => setTab("discovery") }, "Discovery", pending ? /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-badge-dot" }, pending) : null)), narrow && searchOpen ? null : /* @__PURE__ */ react_dashboard_default.createElement("span", { className: "at-flex" }), busy ? /* @__PURE__ */ react_dashboard_default.createElement(Spinner, { size: 12 }) : null, /* @__PURE__ */ react_dashboard_default.createElement(
+        TaskSearch,
+        {
+          api,
+          today: ctx.today,
+          open: searchOpen,
+          onOpenChange: (v) => {
+            if (v) setSelectedId(null);
+            setSearchOpen(v);
+          },
+          narrow,
+          onPick: (id) => {
+            setSettingsOpen(false);
+            setSelectedId(id);
+          }
+        }
+      ), /* @__PURE__ */ react_dashboard_default.createElement(IconButton, { icon: "gear", label: "Settings", className: cx(settingsOpen && "is-on"), onClick: () => {
         setSelectedId(null);
         setSettingsOpen((v) => !v);
       } })), /* @__PURE__ */ react_dashboard_default.createElement("div", { className: cx("at-main", selectedId && !narrow && "has-panel", settingsOpen && !narrow && "has-panel") }, tab === "tasks" ? /* @__PURE__ */ react_dashboard_default.createElement(TasksView, { narrow }) : /* @__PURE__ */ react_dashboard_default.createElement(DiscoveryView, { runs, info: runsInfo, streams, error: runsError, loading: runsLoading, reload: loadRuns, onAction: onDiscoveryAction })), selectedId ? /* @__PURE__ */ react_dashboard_default.createElement(TaskPanel, { id: selectedId, narrow, onClose: () => setSelectedId(null) }) : null, settingsOpen && !selectedId ? /* @__PURE__ */ react_dashboard_default.createElement(SettingsPanel, { narrow, onClose: () => setSettingsOpen(false) }) : null);

@@ -111,6 +111,31 @@ async def tasks(request: Request):
     return await handle(request, run)
 
 
+@router.get("/search")
+async def search(request: Request):
+    """Tasks whose title contains every word typed (any order, any case): open tasks first, then by date, newest first."""
+    q = request.query_params
+
+    def run() -> dict[str, Any]:
+        words = (q.get("q") or "").lower().split()
+        try:
+            limit = max(1, min(int(q.get("limit") or 30), 100))
+        except ValueError:
+            limit = 30
+        if not words:
+            return {"ok": True, "count": 0, "tasks": []}
+        rt = runtime()
+        store = rt.store()
+        hits = [doc for doc in store.scan().tasks if all(w in str(doc.title or "").lower() for w in words)]
+        phrase = " ".join(words)
+        # Newest date first (undated last), then the stronger orderings on top (sorts are stable).
+        hits.sort(key=lambda d: tf.norm_date(d.fm.get("scheduled")) or tf.norm_date(d.fm.get("due")) or "", reverse=True)
+        hits.sort(key=lambda d: (d.is_closed, not str(d.title or "").lower().startswith(phrase),
+                                 phrase not in str(d.title or "").lower()))
+        return {"ok": True, "count": len(hits), "tasks": [_row(store, doc) for doc in hits[:limit]]}
+    return await handle(request, run)
+
+
 @router.get("/overdue")
 async def overdue(request: Request):
     q = request.query_params

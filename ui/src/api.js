@@ -62,6 +62,8 @@ export function makeTransport(send) {
     tasks: (from, to, { area, includeDone = true } = {}) =>
       call('GET', '/tasks' + qs({ from, to, area, include_done: includeDone })),
     overdue: ({ area } = {}) => call('GET', '/overdue' + qs({ area })),
+    // Title search across every task, open first.
+    search: (q, { limit } = {}) => call('GET', '/search' + qs({ q, limit })),
     task: (id) => call('GET', `/tasks/${enc(id)}`),
     patch: (id, changes) => call('PATCH', `/tasks/${enc(id)}`, changes),
     complete: (id) => call('POST', `/tasks/${enc(id)}/complete`, {}),
