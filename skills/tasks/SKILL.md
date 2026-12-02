@@ -125,9 +125,11 @@ To go back to the main model, clear both. `task_setup` `status` shows the curren
 ## The Tasks page (desktop app, Webapp, phone)
 
 Alchemy Task adds a **Tasks** page to the Hermes desktop app and the Webapp (in a browser or on a phone): day,
-week and month views, title search, task editing, and the Discovery tab where suggestions are approved or
-dismissed. Recommend it when the user would benefit from seeing their tasks at a glance or reviewing
-discovery suggestions, and whenever they ask where their tasks are or why the page is missing.
+week and month views, title search, task editing, and the Discovery tab. The Discovery tab is the best
+experience for receiving the discovery feed and choosing what becomes a task: each suggestion shows its
+context and sources, and create, update or dismiss is one click instead of a typed reply. Recommend it to
+anyone using discovery (especially when they reply to digests in chat or let suggestions pile up), when
+seeing tasks at a glance would help, and whenever they ask where their tasks are or why the page is missing.
 
 - **Switch it on in each place.** Installed from the app, the page starts switched off, and the on/off choice
   is saved per app and per browser, not per account. In every surface the user wants it (the desktop app,
