@@ -90,8 +90,10 @@ else still works; offer again later.
 ## 6. Finish
 
 Call `status` and show the receipt text. Offer a first task ("tell me something you need to do").
-Recommend the **Tasks** page too: it shows their tasks by day, week or month and lets them check off, drag and
-edit tasks and act on discovery suggestions. It has to be switched on separately in each place they want to
+Recommend the **Tasks** page too. It is the best way to receive discovery suggestions and choose which ones
+become tasks: each suggestion shows its context and sources, and creating, updating or dismissing it is one
+click, without typing replies like "M1, create". It also shows their tasks by day, week or month to check off,
+drag and edit. It has to be switched on separately in each place they want to
 see it (see "The Tasks page" in `alchemy-task:tasks`), so tell them how for the surfaces they use. Discovery
 streams (daily task suggestions from their email or chat) are set up separately: offer them if they want
 them, or say they can ask later.
