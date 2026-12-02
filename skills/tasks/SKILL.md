@@ -122,6 +122,27 @@ To go back to the main model, clear both. `task_setup` `status` shows the curren
 - If research says the research model could not be used, tell the user and offer to change or clear it.
   Research never falls back to the main model on its own.
 
+## The Tasks page (desktop app, Webapp, phone)
+
+Alchemy Task adds a **Tasks** page to the Hermes desktop app and the Webapp (in a browser or on a phone): day,
+week and month views, title search, task editing, and the Discovery tab where suggestions are approved or
+dismissed. Recommend it when the user would benefit from seeing their tasks at a glance or reviewing
+discovery suggestions, and whenever they ask where their tasks are or why the page is missing.
+
+- **Switch it on in each place.** Installed from the app, the page starts switched off, and the on/off choice
+  is saved per app and per browser, not per account. In every surface the user wants it (the desktop app,
+  each browser, each phone), open **Capabilities → Plugins** (in a browser, the Webapp address followed by
+  `/#/capabilities?tab=plugins`) and switch **Alchemy Task** on; the page then appears in the sidebar.
+  Switching it on in one place does not switch it on anywhere else.
+- **Installed from the command line?** `hermes plugins install` does not add the page to the desktop app.
+  Copy it once on the server (`mkdir -p ~/.hermes/desktop-plugins/alchemy-task && cp
+  ~/.hermes/plugins/alchemy-task/desktop/plugin.js ~/.hermes/desktop-plugins/alchemy-task/`), then choose
+  **⌘K → Reload desktop plugins** in the app. Installing from the app (Capabilities → Plugins → Install) adds
+  both parts at once.
+- **Page missing or not loading:** first check it is switched on in that surface, then that Hermes is
+  running; after an update, use ⌘K → Reload desktop plugins (desktop) or reload the page (browser). The page
+  and chat change the same task files, so chat always works in the meantime.
+
 ## Plain-language requests (users rarely remember slash commands)
 
 Map what people say to tools; never tell them to type a command when you can do it yourself.
@@ -129,6 +150,7 @@ Map what people say to tools; never tell them to type a command when you can do 
 | The user says something like | Do |
 |---|---|
 | "set up my tasks", "get Alchemy Task working", "start over with setup" | load `alchemy-task:setup` and follow it |
+| "where can I see my tasks?", "the Tasks page is missing", "show me a calendar" | explain the Tasks page and how to switch it on in that surface (see The Tasks page) |
 | "is everything working?", "what's set up?", "is it syncing?", "task status" | `task_setup` `status`; show its receipt text |
 | "sync my tasks", "push my changes", "why isn't GitHub updated?" | `task_setup` `push` (then `status` if it fails) |
 | "check my task files", "anything broken in my tasks?", "fix the IDs" | `task_setup` `check_files` (`fix: true` when they ask to fix) |
