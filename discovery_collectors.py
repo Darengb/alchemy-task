@@ -60,6 +60,23 @@ def _complete_thread(thread):
             raise UserError('incomplete primary message')
 
 
+def _usable_thread(thread):
+    """A thread the reader sent whole in message count but not marked complete (for example with long bodies
+    shortened): every message has an id, a date and a payload, so it can still be read."""
+    msgs = thread.get('messages') if isinstance(thread, dict) else None
+    return bool(msgs) and isinstance(msgs, list) and all(
+        isinstance(m, dict) and m.get('id') and 'internalDate' in m and isinstance(m.get('payload'), dict) for m in msgs)
+
+
+def _thread_title(threads):
+    for thread in threads:
+        for msg in (thread.get('messages') or []) if isinstance(thread, dict) else []:
+            for h in ((msg.get('payload') or {}).get('headers') or []) if isinstance(msg, dict) else []:
+                if str(h.get('name', '')).lower() == 'subject' and str(h.get('value', '')).strip():
+                    return ' '.join(str(h['value']).split())[:80]
+    return ''
+
+
 def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, read_replies=None):
     """Bind daily normalization to SourceAdapter; see docs API for raw fields.
 
@@ -152,22 +169,38 @@ def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, rea
                 direct_messages.setdefault(tid, []).append(item)
                 continue
             refs.setdefault(tid, []).append(item)
+        partial = list(state.get('partial') or [])
         for tid in sorted(refs):
             if tid in state['threads']:
                 continue
             full = [t for t in refs[tid] if 'messages' in t and t.get('complete') is True and not t.get('truncated')]
+            shortened = False
             if not full:
-                if read_thread is None:
-                    raise UserError('unexpanded mail thread requires approved read_thread')
-                result = invoke(read_thread, actual, start, end, tid)
-                _validate(result, frozen, start, end)
-                if not _pagination(result):
-                    raise UserError('mail thread pagination incomplete')
-                full = result['items']
-                if len(full) != 1 or full[0].get('id') != tid:
-                    raise UserError('mail thread identity mismatch')
+                try:
+                    if read_thread is None:
+                        raise UserError('unexpanded mail thread requires approved read_thread')
+                    result = invoke(read_thread, actual, start, end, tid)
+                    _validate(result, frozen, start, end)
+                    if not _pagination(result):
+                        raise UserError('mail thread pagination incomplete')
+                    full = result['items']
+                    if len(full) != 1 or full[0].get('id') != tid:
+                        raise UserError('mail thread identity mismatch')
+                except Exception:  # noqa: BLE001 - fail open per thread: one thread never fails the source
+                    # Use what the reader sent (a long thread it shortened), or skip just this thread; the
+                    # digest names it under Needs attention either way.
+                    usable = [t for t in refs[tid] if _usable_thread(t)]
+                    title = _thread_title(refs[tid]) or tid
+                    if not usable:
+                        partial.append('thread %s skipped: %s' % (tid, title))
+                        state['partial'] = partial
+                        atomic_json(pending, state)
+                        continue
+                    full, shortened = usable[:1], True
+                    partial.append('thread %s skipped: %s (too long to read in full)' % (tid, title))
             for thread in full:
-                _complete_thread(thread)
+                if not shortened:
+                    _complete_thread(thread)
             # Pure normalizer dedupes message IDs, and rejects contradictory
             # bodies. Save raw union so snapshot also includes service notes.
             messages = {}
@@ -178,6 +211,7 @@ def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, rea
                         raise UserError('contradictory full message snapshot')
                     messages[mid] = msg
             state['threads'][tid] = {'id': tid, 'messages': sorted(messages.values(), key=lambda m: int(m['internalDate']))}
+            state['partial'] = partial
             atomic_json(pending, state)
         threads = list(state['threads'].values())
         if direct_messages:
@@ -191,7 +225,15 @@ def make_daily_reader(config, read_page, *, snapshot_root, read_thread=None, rea
         published = (kind == 'mail' or (kind == 'transcript' and bool(frozen.get('mailbox_source')))) and not direct_messages
         if published:
             publish_snapshot(snapshot, account=frozen['account_key'], start=start, end=end, threads=threads, complete=True)
-        return project(threads, start, end, raw_pages=state['pages'], shared_snapshot_published=published)
+        result = project(threads, start, end, raw_pages=state['pages'], shared_snapshot_published=published)
+        notes = list(state.get('partial') or [])
+        if notes and kind != 'mail':
+            # A transcript source only reports threads it actually admitted; the mailbox source reports the rest.
+            admitted = {str(s).rsplit(':', 1)[-1] for i in result['items'] for s in i.get('source_ids') or []}
+            notes = [n for n in notes if n.split(' ', 2)[1] in admitted]
+        if notes:
+            result['collection'] = {**(result.get('collection') or {}), 'partial': notes}
+        return result
 
     def project(threads, start, end, **metadata):
         normalized = normalize_mail_threads(threads, {**frozen, 'window_start': start, 'window_end': end})

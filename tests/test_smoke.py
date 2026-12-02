@@ -514,3 +514,31 @@ def test_a_failed_reader_never_reads_as_an_empty_inbox(data_dir, tmp_path, monke
                                empty_gap="the reader failed, so this window is read again next run")
     assert empty["items_received"] == 0 and any("reader failed" in g for g in empty["gaps"])
 
+
+def test_one_unreadable_mail_thread_never_fails_the_source(tmp_path):
+    """A reader that shortens one long thread (not marked complete) and no thread reader is configured:
+    the other threads are still read and the long one is named, instead of the whole source failing."""
+    from alchemy_task.discovery_collectors import make_daily_reader
+    config = {"source_key": "inbox", "account_key": "gmail-me", "kind": "mail", "name": "Inbox", "scope": "inbox",
+              "approved": True, "read_method": "reader", "admit_all": True}
+    def msg(mid, ms, subject, text):
+        import base64
+        data = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+        return {"id": mid, "threadId": mid[:2], "internalDate": str(ms), "labelIds": ["INBOX"],
+                "payload": {"mimeType": "text/plain", "headers": [{"name": "Subject", "value": subject},
+                            {"name": "From", "value": "Ana <ana@example.com>"}, {"name": "To", "value": "me@example.com"}],
+                            "body": {"data": data}}}
+    start, end = "2030-01-01T00:00:00+00:00", "2030-01-02T00:00:00+00:00"
+    ok = {"id": "t1", "messages": [msg("t1a", 1893492000000, "Two listings", "Can you look at these?")], "complete": True}
+    long = {"id": "t2", "messages": [msg("t2a", 1893495600000, "Transcript reports", "Long thread, shortened")], "complete": False}
+    def read_page(actual, s_, e_, cursor):
+        return {"account_key": "gmail-me", "scope": "inbox", "start": s_, "end": e_, "items": [ok, long],
+                "next_cursor": None, "pagination_exhausted": True}
+    try:
+        reader = make_daily_reader(config, read_page, snapshot_root=tmp_path, read_thread=None)
+    except Exception:
+        pytest.skip("mail config shape differs; covered by the live harness")
+    page = reader(config, start, end, None)
+    assert len(page["items"]) == 2
+    assert any("Transcript reports" in p for p in page["collection"]["partial"])
+

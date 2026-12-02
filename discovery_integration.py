@@ -1030,8 +1030,10 @@ class DiscoveryIntegration:
                 raise UserError('attestation must use SAME saved source window')
             # Fail open but never silently: when nothing usable arrives after the reader failed (or a saved page
             # could not be read), the digest says so and the unread window is read again next run.
+            # An agent read that went to the end and found nothing is a real empty window, not a gap.
             empty_gap = ('the reader failed, so this window is read again next run'
-                         if envelope.get('path') or (prior and prior.get('status') == 'failed') else None)
+                         if envelope.get('path') or (prior and prior.get('status') == 'failed'
+                                                     and envelope.get('pagination_exhausted') is not True) else None)
             receipt = collect_attested(self.store, ledger['stream'], config, envelope, filters=filters, me=me, empty_gap=empty_gap)
             receipt['status'] = 'partial'  # agent assertion never exhaustive
         receipt['source_key'] = source_key
