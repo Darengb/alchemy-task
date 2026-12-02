@@ -288,12 +288,16 @@ def extract_json(value: str | dict[str, Any]) -> dict[str, Any]:
     return objects[0]
 
 
-def validate_bundle(bundle: Any, cid: str, expected_sources: list[Any], *, other_sources: dict[str, list[Any]] | None = None, action_registry: list[dict[str, Any]] | None = None) -> list[tuple[str, dict[str, Any], list[str]]]:
+def validate_bundle(bundle: Any, cid: str, expected_sources: list[Any], *, other_sources: dict[str, list[Any]] | None = None, action_registry: list[dict[str, Any]] | None = None, dropped: list[dict[str, str]] | None = None) -> list[tuple[str, dict[str, Any], list[str]]]:
     """Validate the entire daily bundle before materializing any independent unit.
 
     Return (workstream_id, normalized research, decisive canonical IDs) tuples.
     Optional registry is parent-verified, frozen against the assignment, not child
     authority. Related identities never supply assignment coverage or hashes.
+
+    A decomposed bundle keeps its valid workstreams: each workstream that breaks a rule is left out
+    (and described in ``dropped``, when given, as {title, reason}). If none is valid the first error
+    is raised. A single-workstream bundle is always all or nothing.
     """
     bundle = extract_json(bundle)
     if bundle.get('candidate_id') != cid:
@@ -313,57 +317,98 @@ def validate_bundle(bundle: Any, cid: str, expected_sources: list[Any], *, other
     others = {key: [canonical_source_id(x) for x in value] for key, value in (other_sources or {}).items() if key != cid}
     valid_units, seen_ids, seen_decisive_sets, seen_keys = [], set(), [], set()
     action_ids = set()
+    decomposed = len(workstreams) > 1
+    problems = []
     for supplied in workstreams:
-        exact = supplied['exact_source_ids']
-        canonical = [canonical_source_id(x) for x in exact]
-        if len(canonical) != len(set(canonical)):
-            raise UserError('workstream exact_source_ids must be unique')
-        if any(not any(source_identity_covers(assigned, reported) for assigned in expected) for reported in canonical):
-            raise UserError('workstream source is outside assigned thread identity')
-        # An anchored action (frozen by the parent or automatically from the bundle) is its own identity.
-        if len(workstreams) > 1 and 'action_key' not in supplied and not any(is_message_refinement(x) for x in canonical):
-            raise UserError('each decomposed workstream requires a decisive message identity')
-        normalized = copy.deepcopy(supplied)
-        action_id = None
-        if 'action_key' in normalized:
-            key = normalized.pop('action_key')
-            anchor = normalized.pop('action_anchor')
-            relation = normalized.pop('action_relation')
-            if key in seen_keys:
-                raise UserError('duplicate action key')
+        try:
+            unit, key, action_id = _validate_workstream(supplied, cid, expected, others, action_registry, decomposed,
+                                                        seen_ids, seen_decisive_sets, seen_keys, action_ids)
+        except UserError as exc:
+            if not decomposed:
+                raise
+            # One workstream that breaks an identity rule is dropped alone; the rule stays strict for it.
+            problems.append((exc, {'title': str(supplied.get('title') or '')[:MAX_TITLE_CHARS], 'reason': _dropped_reason(str(exc))}))
+            continue
+        if key is not None:
             seen_keys.add(key)
-            entries = [entry for entry in action_registry or [] if entry.get('locator') == anchor['locator'] and entry.get('outcome') == anchor['outcome'] and sorted(entry.get('source_ids', [])) == sorted(set(expected))]
-            if len(entries) != 1:
-                raise UserError('action anchor lacks frozen parent verification')
-            action_id = entries[0]['action_id']
-            if action_id in action_ids:
-                raise UserError('duplicate action outcome')
-            if len(workstreams) > 1 and relation != 'independent':
-                raise UserError('same_action must be reconciled before bundle acceptance')
-            action_ids.add(action_id)
-        wid = workstream_id(cid, exact, action_id=action_id) if action_id else workstream_id(cid, exact)
-        if wid in seen_ids:
-            raise UserError('duplicate workstream decisive identity' + DECISIVE_REPAIR)
-        for previous, previous_action in seen_decisive_sets:
-            overlap = any(source_identity_covers(left, right) or source_identity_covers(right, left) for left in previous for right in canonical)
-            if overlap and not (action_id and previous_action and action_id != previous_action):
-                raise UserError('overlapping workstream decisive identity sets' + DECISIVE_REPAIR)
-        for other_id, represented in others.items():
-            if any(source_identity_covers(other, reported) or source_identity_covers(reported, other) for other in represented for reported in canonical):
-                raise UserError(f'workstream identity is represented by another candidate: {other_id}')
-        status = normalized.pop('research_status')
-        normalized['status'] = {'sufficient': 'complete', 'insufficient': 'incomplete', 'failed': 'failed'}[status]
-        normalized['represented_candidate_ids'] = [dep for dep in normalized['represented_candidate_ids'] if dep != cid]
-        payload = validate_research({'candidate_id': wid, **normalized}, wid, expected)
-        invalid = sorted(set(payload['represented_candidate_ids']) - set(others))
-        if invalid:
-            raise UserError('represented candidate is not a valid shared-index survivor: ' + ', '.join(invalid))
         if action_id:
-            payload.update(action_id=action_id, action_anchor=supplied['action_anchor'], action_relation=supplied['action_relation'])
-        valid_units.append((wid, payload, canonical))
-        seen_ids.add(wid)
-        seen_decisive_sets.append((canonical, action_id))
+            action_ids.add(action_id)
+        valid_units.append(unit)
+        seen_ids.add(unit[0])
+        seen_decisive_sets.append((unit[2], action_id))
+    if problems and not valid_units:
+        raise problems[0][0]  # nothing valid to keep: the whole bundle is retried as before
+    if dropped is not None:
+        dropped.extend(p[1] for p in problems)
     return valid_units
+
+
+# Plain words for why one workstream of a split conversation was left out (shown to the user).
+_DROPPED_REASONS = (
+    ('represented by another candidate', 'left out because it is represented by another item in this run'),
+    ('decisive message identity', 'left out because research did not name the message that asks for it'),
+    ('duplicate action', 'left out because it repeats another action from the same conversation'),
+    ('overlapping workstream decisive identity', 'left out because it points at the same message as another action from this conversation'),
+    ('duplicate workstream decisive identity', 'left out because it points at the same message as another action from this conversation'),
+    ('outside assigned thread', 'left out because it cites a message from a different conversation'),
+)
+
+
+def _dropped_reason(error: str) -> str:
+    for marker, text in _DROPPED_REASONS:
+        if marker in error:
+            return text
+    return 'left out because its research did not pass a check'
+
+
+def _validate_workstream(supplied, cid, expected, others, action_registry, decomposed, seen_ids, seen_decisive_sets, seen_keys, action_ids):
+    """One workstream: (unit, action key or None, action id or None). Raises UserError naming the broken rule."""
+    exact = supplied['exact_source_ids']
+    canonical = [canonical_source_id(x) for x in exact]
+    if len(canonical) != len(set(canonical)):
+        raise UserError('workstream exact_source_ids must be unique')
+    if any(not any(source_identity_covers(assigned, reported) for assigned in expected) for reported in canonical):
+        raise UserError('workstream source is outside assigned thread identity')
+    # An anchored action (frozen by the parent or automatically from the bundle) is its own identity.
+    if decomposed and 'action_key' not in supplied and not any(is_message_refinement(x) for x in canonical):
+        raise UserError('each decomposed workstream requires a decisive message identity')
+    normalized = copy.deepcopy(supplied)
+    action_id = None
+    key = None
+    if 'action_key' in normalized:
+        key = normalized.pop('action_key')
+        anchor = normalized.pop('action_anchor')
+        relation = normalized.pop('action_relation')
+        if key in seen_keys:
+            raise UserError('duplicate action key')
+        entries = [entry for entry in action_registry or [] if entry.get('locator') == anchor['locator'] and entry.get('outcome') == anchor['outcome'] and sorted(entry.get('source_ids', [])) == sorted(set(expected))]
+        if len(entries) != 1:
+            raise UserError('action anchor lacks frozen parent verification')
+        action_id = entries[0]['action_id']
+        if action_id in action_ids:
+            raise UserError('duplicate action outcome')
+        if decomposed and relation != 'independent':
+            raise UserError('same_action must be reconciled before bundle acceptance')
+    wid = workstream_id(cid, exact, action_id=action_id) if action_id else workstream_id(cid, exact)
+    if wid in seen_ids:
+        raise UserError('duplicate workstream decisive identity' + DECISIVE_REPAIR)
+    for previous, previous_action in seen_decisive_sets:
+        overlap = any(source_identity_covers(left, right) or source_identity_covers(right, left) for left in previous for right in canonical)
+        if overlap and not (action_id and previous_action and action_id != previous_action):
+            raise UserError('overlapping workstream decisive identity sets' + DECISIVE_REPAIR)
+    for other_id, represented in others.items():
+        if any(source_identity_covers(other, reported) or source_identity_covers(reported, other) for other in represented for reported in canonical):
+            raise UserError(f'workstream identity is represented by another candidate: {other_id}')
+    status = normalized.pop('research_status')
+    normalized['status'] = {'sufficient': 'complete', 'insufficient': 'incomplete', 'failed': 'failed'}[status]
+    normalized['represented_candidate_ids'] = [dep for dep in normalized['represented_candidate_ids'] if dep != cid]
+    payload = validate_research({'candidate_id': wid, **normalized}, wid, expected)
+    invalid = sorted(set(payload['represented_candidate_ids']) - set(others))
+    if invalid:
+        raise UserError('represented candidate is not a valid shared-index survivor: ' + ', '.join(invalid))
+    if action_id:
+        payload.update(action_id=action_id, action_anchor=supplied['action_anchor'], action_relation=supplied['action_relation'])
+    return (wid, payload, canonical), key, action_id
 
 
 MAX_PREVIOUS_RUNS = 40

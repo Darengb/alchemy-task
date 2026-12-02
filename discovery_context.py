@@ -46,21 +46,34 @@ class DiscoveryContext:
         scan = task_store.scan()
         resources = {}
         inventory = []
-        for doc in sorted(scan.tasks, key=lambda d: task_store.rel(d.path)):
+        inventory_errors = [dict(x) for x in scan.errors]
+        def safe_rel(path):
+            try:
+                return task_store.rel(path), None
+            except ValueError:
+                return str(path), 'task file lives outside the task folders'
+        for doc in sorted(scan.tasks, key=lambda d: safe_rel(d.path)[0]):
+            rel, problem = safe_rel(doc.path)
             real = doc.path.resolve()
-            if not any(real.is_relative_to(folder.resolve()) for _, folder in task_store.task_dirs()):
-                raise UserError('task inventory contains escaping path')
-            rel = task_store.rel(doc.path)
+            if problem or not any(real.is_relative_to(folder.resolve()) for _, folder in task_store.task_dirs()):
+                # A task file that escapes the task folders is left out alone; the rest are indexed.
+                inventory_errors.append({'path': rel, 'error': problem or 'task file lives outside the task folders'})
+                continue
             name = 'task-body-' + hashlib.sha256(rel.encode()).hexdigest()[:24]
             # Complete raw document (all statuses, managed dossiers) stays fetchable on demand;
             # the index below is compact and carries no bodies.
-            body = self.store.put_resource(run_id, name, doc.raw.decode('utf-8'))
+            try:
+                text = doc.raw.decode('utf-8')
+            except UnicodeDecodeError:
+                inventory_errors.append({'path': rel, 'error': 'task file is not readable text'})
+                continue
+            body = self.store.put_resource(run_id, name, text)
             inventory.append({'task_id': str(doc.fm.get('task_id') or ''), 'title': doc.title, 'status': str(doc.fm.get('status') or ''),
                               'area': str(doc.fm.get('area') or task_store.area_of(doc.path) or ''), 'due': str(doc.fm.get('due') or ''),
                               'summary': _one_line(doc.fm, doc.body), 'path': rel, 'body': name, 'revision': body['sha256']})
         resources['task_inventory'] = self.store.put_resource(run_id, 'task_inventory', {
-            'tasks': inventory, 'errors': scan.errors, 'untagged': [task_store.rel(p) for p in scan.untagged], 'all_statuses': True,
-            'complete': not scan.errors,
+            'tasks': inventory, 'errors': inventory_errors, 'untagged': [safe_rel(p)[0] for p in scan.untagged], 'all_statuses': True,
+            'complete': not inventory_errors,
             'bodies': 'Compact index. Fetch a full task body only when it is plausibly relevant: discovery_research_fetch(resource=body, revision=revision).'})
         installed = []
         if self.skills_root:
@@ -68,9 +81,9 @@ class DiscoveryContext:
             for path in sorted(self.skills_root.rglob('SKILL.md')):
                 real = path.resolve()
                 if not real.is_relative_to(self.skills_root) or not real.is_file():
-                    raise UserError('installed skill escapes approved root')
+                    continue  # one odd skill path is skipped; the rest are frozen
                 rel = path.parent.relative_to(self.skills_root).as_posix()
-                text = real.read_text(encoding='utf-8')
+                text = real.read_text(encoding='utf-8', errors='replace')
                 skill_name, description = _skill_meta(text)
                 # Only skills that match the run's candidates (plus the discovery and tasks skills) are frozen.
                 if not _skill_relevant(rel, skill_name, description, wanted):
@@ -86,7 +99,7 @@ class DiscoveryContext:
             if not path.is_relative_to(self.skills_root) or not path.is_file():
                 raise UserError('skill outside approved installed root or missing')
             name = 'skill-' + skill.replace('/', '-')
-            resources[name] = self.store.put_resource(run_id, name, path.read_text(encoding='utf-8'))
+            resources[name] = self.store.put_resource(run_id, name, path.read_text(encoding='utf-8', errors='replace'))
         resources['source_config'] = self.store.put_resource(run_id, 'source_config', source_config)
         resources['context-rubric'] = self.store.put_resource(run_id, 'context-rubric', rubric)
         self.store.put_resource(run_id, 'context-bootstrap', resources)

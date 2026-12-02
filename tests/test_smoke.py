@@ -709,3 +709,171 @@ def test_one_bad_slack_seed_or_thread_skips_only_itself():
     assert [i["source_ids"][0].split(":")[2] for i in page["items"]] == ["C1"]
     assert "longer" in page["items"][0]["messages"][0]["text"]
     assert len(page["collection"]["partial"]) == 3
+
+def test_one_bad_item_never_stops_the_digest(data_dir):
+    """A malformed item is named under Needs attention while the rest are still numbered."""
+    from alchemy_task.core.attention import sort_failures
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    from alchemy_task.discovery_digest import DiscoveryDigest, _link_keys
+    assert _link_keys('https://[bad/x') == (None, None)  # a broken link is skipped, never fatal
+    good = {'kind': 'new', 'unit_id': 'u1', 'research_revision': 'r1', 'title': 'Book the venue'}
+    items = [good, {'kind': 'bogus', 'unit_id': 'u2', 'title': 'Broken one'}, {'kind': 'new', 'unit_id': 'u3', 'title': 'Broken two'}]
+    digest = DiscoveryDigest(data_dir / 'discovery')
+    prepared = digest.prepare('run1', stream='work', day='2030-01-01', origin={'session_id': 's'}, items=items)
+    assert [i['unit_id'] for i in prepared['items']] == ['u1']
+    attention, _, _ = sort_failures(prepared['failures'])
+    assert {f['title'] for f in attention} == {'Broken one', 'Broken two'}
+    assert digest.get('run1')['items'][0]['unit_id'] == 'u1'  # the digest was saved despite the bad items
+
+
+def test_one_bad_launch_fails_only_that_candidate(data_dir):
+    """A candidate whose research cannot start is recorded failed and skipped; the run still completes."""
+    from alchemy_task import runtime
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    from alchemy_task.discovery_runner import DiscoveryRunner
+    store = DiscoveryStore(data_dir / 'discovery')
+    run = store.init_run(stream='work', business_date='2030-01-01', config={'sources': ['work'], 'mode': 'production'})
+    items = store.add_candidates(run, [
+        {'title': 'Ask', 'source_ids': [{'type': 'slack', 'workspace_id': 'T1', 'channel_id': 'C1', 'thread_root_ts': '171.1', 'message_ts': '171.2'}]},
+        {'title': 'Other', 'source_ids': [{'type': 'slack', 'workspace_id': 'T1', 'channel_id': 'C2', 'thread_root_ts': '181.1', 'message_ts': '181.2'}]}])
+    store.freeze_index(run, rubric='r')
+    with store._lock(store._run_lock_name(run)):
+        ledger = store.get_run(run)
+        ledger['origin'] = {'session_id': 'parent'}
+        store._save(run, ledger)
+    runner = DiscoveryRunner(object(), object(), store=store)
+    bad, other = items[0]['candidate_id'], items[1]['candidate_id']
+    attempt = store.reserve_attempt(run, bad, owner_session='parent', daily_limit=1000)
+    runner._launch_failed(run, bad, attempt, ValueError('bootstrap exceeds lifecycle context'))
+    assert store.get_attempt(run, attempt['token'])['fenced']  # the reserved attempt is settled, not live
+    assert runner._eligible(run) == [other]
+    result = runner.join(run, session_id='parent')
+    assert {f['candidate_id'] for f in result['failures']} == {bad}
+    assert [p['candidate_id'] for p in result['pending']] == [other]  # the other item is still queued, not poisoned
+
+
+def test_a_decomposed_bundle_loses_only_the_rule_breaker():
+    """One workstream that cites the same message twice is dropped with a plain reason; the rest are accepted."""
+    from alchemy_task.core import discovery_research as research
+    bundle = json.loads((FIXTURES / 'discovery' / 'bundle.json').read_text())
+    w = bundle['workstreams'][0]
+    bundle['workstreams'] = [w, json.loads(json.dumps(w))]  # the second repeats the first's decisive identity
+    dropped = []
+    units = research.validate_bundle(bundle, bundle['candidate_id'],
+                                     [{'type': 'slack', 'workspace_id': 'T1', 'channel_id': 'C1', 'thread_root_ts': '171.1', 'message_ts': '171.2'}],
+                                     dropped=dropped)
+    assert [u[0] for u in units] and dropped and 'message' in dropped[0]['reason']
+
+
+def test_a_malformed_timestamp_never_disables_the_wake_reasons():
+    """A corrupt 'done' counts as missing so the slot fires, and one bad value cannot mute the other reasons."""
+    import datetime as dt
+    from alchemy_task.core import precheck
+    now = dt.datetime(2030, 1, 1, 9, 30, tzinfo=dt.timezone.utc)
+    streams = {'work': {'job_id': 'j1', 'schedule': '0 9 * * *', 'timezone': 'UTC'}}
+    data = {'streams': streams, precheck.SLOT_STATE: {'work': {'done': 'not-a-date'}},
+            precheck.RUN_REQUEST_STATE: {}, precheck.FOLLOW_UP_STATE: {'work': {'pending': {'at': (now - dt.timedelta(minutes=10)).isoformat()}}}}
+    woke = precheck.discovery_wake(data.get, 'work', now)
+    assert woke['wakeAgent'] is True and woke['reason'] in {'slot', 'follow_up'}
+    data[precheck.SLOT_STATE] = {'work': {'done': (now + dt.timedelta(minutes=15)).isoformat()}}  # the 9:00 slot was done
+    woke = precheck.discovery_wake(data.get, 'work', now)  # slot was already done; the follow-up is still due
+    assert woke['wakeAgent'] is True and woke['reason'] == 'follow_up'
+    # A corrupt active start time neither fires nor blocks the other reasons.
+    data[precheck.FOLLOW_UP_STATE] = {'work': {'active': {'since': 'garbage', 'run_id': 'r1'}, 'resume': {'run_id': 'r1', 'count': 99}}}
+    assert precheck.discovery_wake(data.get, 'work', now)['wakeAgent'] is False
+
+
+def test_one_bad_run_never_breaks_the_run_list(settings, data_dir, tmp_path, monkeypatch):
+    """The backend list and a run's detail survive a corrupt run record and a corrupt plan postimage."""
+    from alchemy_task import runtime
+    from alchemy_task.discovery_integration import DiscoveryIntegration
+    ctx = FakeCtx({'workspace_root': settings.workspace_root, 'timezone': settings.timezone}, data_dir)
+    rt = runtime.Runtime(ctx, settings, data_dir)
+    integration = DiscoveryIntegration(rt, profile_home=tmp_path / 'profile')
+    monkeypatch.setattr(integration, '_all_runs', lambda: [{'run_id': 'x', 'origin': {'session_id': 'parent'}}])
+    listed = integration.backend(session_id='parent')
+    assert listed['runs'] == [{'run_id': 'x', 'unreadable': 'could not be read'}]
+    store, run = _accepted_run(data_dir, suggested_due='2030-01-07')
+    ctx.state.set('streams', {'work': {'name': 'work', 'mode': 'production', 'areas': ['work'], 'research_cap': 50,
+                                       'sources': [{'name': 'Feed', 'scope': ['board'], 'method': 'reader'}],
+                                       'deliver': 'origin', 'origin_session': 'parent', 'label': ''}})
+    integration2 = DiscoveryIntegration(rt, profile_home=tmp_path / 'profile')
+    for c in store.get_run(run)['candidates']:
+        if c.get('parent_candidate_id'):
+            integration2.record_decision(run, c['candidate_id'], decision='propose', reason='New action.', session_id='parent')
+    integration2.finalize(run, session_id='parent')
+    # A proposal record missing from the digest ledger still reads as pending.
+    from alchemy_task.core.discovery_state import atomic_json
+    data = integration2.digest._load()
+    pid = next(iter(data['proposals']))
+    saved = {k: v for k, v in data['proposals'].items()}
+    data['proposals'].pop(pid)
+    atomic_json(integration2.digest.path, data)
+    detail = integration2.project_run(store.get_run(run))
+    assert detail['proposals'][0]['state'] == 'pending'
+    atomic_json(integration2.digest.path, {**integration2.digest._load(), 'proposals': saved})
+
+
+def test_a_corrupt_plan_shows_on_its_own_proposal(settings, data_dir, tmp_path):
+    """An approved proposal whose saved plan postimage cannot be parsed reports that on itself."""
+    from alchemy_task import runtime
+    from alchemy_task.core.discovery_state import atomic_json, read_json
+    from alchemy_task.discovery_integration import DiscoveryIntegration
+    ctx = FakeCtx({'workspace_root': settings.workspace_root, 'timezone': settings.timezone}, data_dir)
+    rt = runtime.Runtime(ctx, settings, data_dir)
+    ctx.state.set('streams', {'work': {'name': 'work', 'mode': 'production', 'areas': ['work'], 'research_cap': 50,
+                                       'sources': [{'name': 'Feed', 'scope': ['board'], 'method': 'reader'}],
+                                       'deliver': 'origin', 'origin_session': 'parent', 'label': ''}})
+    store, run = _accepted_run(data_dir, suggested_due='2030-01-07')
+    integration = DiscoveryIntegration(rt, profile_home=tmp_path / 'profile')
+    for c in store.get_run(run)['candidates']:
+        if c.get('parent_candidate_id'):
+            integration.record_decision(run, c['candidate_id'], decision='propose', reason='New action.', session_id='parent')
+    integration.finalize(run, session_id='parent')
+    integration.decide({'approve': ['1'], 'day': '2030-01-01', 'edits': {'1': {'area': 'work'}}}, session_id='parent', today='2030-01-02')
+    unit = next(c['candidate_id'] for c in store.get_run(run)['candidates'] if c.get('parent_candidate_id'))
+    plan_path, _ = integration.conversion._paths(run, unit)
+    atomic_json(plan_path, {**read_json(plan_path), 'postimage': 12345})
+    detail = integration.project_run(store.get_run(run))
+    proposal = detail['proposals'][0]
+    assert proposal.get('plan_unreadable') and proposal['result']['task_id']
+
+
+def test_one_escaping_task_file_never_stops_the_context_freeze(settings, data_dir, tmp_path):
+    """A task file that lives outside the task folders is skipped with a note; the rest are frozen."""
+    import os
+    from alchemy_task import runtime
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    from alchemy_task.discovery_context import DiscoveryContext
+    from fakes import FakeCtx
+    rt = runtime.Runtime(FakeCtx({'workspace_root': settings.workspace_root, 'timezone': settings.timezone}, data_dir), settings, data_dir)
+    ts = rt.store()
+    ts.create(title='Real task', area='work', due='2030-01-02', research=False)
+    tasks_dir = settings.root() / 'areas' / 'work' / 'tasks'
+    outside = tmp_path / 'elsewhere.md'
+    real = tasks_dir / ts.create(title='Escape probe', area='work', due='2030-01-02', research=False).path.name
+    real.rename(outside)
+    os.symlink(outside, real)
+    store = DiscoveryStore(data_dir / 'discovery')
+    run = store.init_run(stream='work', business_date='2030-01-01', config={'sources': ['work'], 'mode': 'production'})
+    resources = DiscoveryContext(rt, store).freeze(run, source_config={'a': 1}, rubric='rubric')
+    inventory = store.read_resource_json(run, resources['task_inventory']['sha256'])
+    assert [t['title'] for t in inventory['tasks'] if t['title'] == 'Real task']
+    assert not [t for t in inventory['tasks'] if t['title'] == 'Escape probe']  # the escaping file was left out
+    assert len(inventory['errors']) == 1 and 'outside the task folders' in inventory['errors'][0]['error']
+
+
+def test_one_oversized_candidate_is_withheld_alone(data_dir):
+    """A candidate whose index entry exceeds the shared byte limit is withheld (the run still freezes)."""
+    from alchemy_task.core.discovery_state import DiscoveryStore
+    store = DiscoveryStore(data_dir / 'discovery')
+    run = store.init_run(stream='work', business_date='2030-01-01', config={'sources': ['work'], 'mode': 'production'})
+    store.add_candidates(run, [{'title': 'Fine', 'source_ids': [{'type': 'slack', 'workspace_id': 'T1', 'channel_id': 'C1', 'thread_root_ts': '171.1', 'message_ts': '171.2'}]}])
+    with store._lock(store._run_lock_name(run)):
+        ledger = store.get_run(run)
+        ledger['candidates'].append({'candidate_id': 'c_big', 'run_id': run, 'occurrence_id': run + ':c_big', 'input_index': 1,
+                                     'title': 'x' * 300000, 'source_ids': [], 'prefilter_disposition': 'research', 'state': 'proposed'})
+        store._save(run, ledger)
+    out = store.freeze_index(run, rubric='r')
+    assert [c['candidate_ids'] for c in out['cohorts']] != []
+    assert store.get_run(run)['resources'].get('index-withheld')['entry_count'] == 1

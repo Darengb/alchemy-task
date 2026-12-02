@@ -1364,6 +1364,22 @@ class DiscoveryIntegration:
         except Exception:  # noqa: BLE001 - a pruned run owns nothing
             return ''
 
+    def _context_task_errors(self, run_id):
+        """Task files the frozen inventory skipped (escaping path, unreadable text), as digest failures."""
+        info = self.store.get_run(run_id)['resources'].get('task_inventory')
+        if not info:
+            return []
+        try:
+            inventory = self.store.read_resource_json(run_id, info['sha256'])
+        except (UserError, OSError, ValueError, KeyError, TypeError):
+            return []
+        out = []
+        for error in inventory.get('errors') or []:
+            path = str((error or {}).get('path') or 'a task file')
+            problem = str((error or {}).get('error') or 'could not be read')
+            out.append({'title': path, 'reason': 'Its task file ' + problem + ', so this run could not see it; every other task was indexed.'})
+        return out
+
     def _with_retry(self, failures, ledger):
         """Mark each failure with whether a later run researches it again (from the source backlog)."""
         run_id = ledger['run_id']
@@ -1864,6 +1880,13 @@ class DiscoveryIntegration:
         if 'freeze-withheld' in ledger['resources']:
             info = ledger['resources']['freeze-withheld']
             supplement_failures += [{'title': x['title'], 'reason': x['reason']} for x in read_json(self.store.resource_path(run_id, info['sha256']))]
+        if 'index-withheld' in ledger['resources']:
+            info = ledger['resources']['index-withheld']
+            titles = {c['candidate_id']: c['title'] for c in ledger['candidates']}
+            supplement_failures += [{'title': titles.get(x['candidate_id']) or 'A source item',
+                                     'reason': x['reason']} for x in read_json(self.store.resource_path(run_id, info['sha256']))]
+        for skipped in self._context_task_errors(run_id):
+            supplement_failures.append({'title': skipped['title'], 'reason': skipped['reason']})
         stream = self._stream(ledger['config'].get('stream_name', ledger['stream']))
         # The delivery owner is frozen with the digest so a later stream removal keeps the run's real delivery state.
         origin = {**ledger['origin'], 'session_id': ledger['origin'].get('stream_origin_session', ledger['origin']['session_id']),
@@ -2127,7 +2150,16 @@ class DiscoveryIntegration:
                 self.runner._parent(run, session_id)
             return self.project_run(ledger)
         if run_id: return project(self.store.get_run(run_id))
-        return {'runs': [project(r) for r in self._all_runs() if session_id in {r['origin'].get('session_id'), r['origin'].get('stream_origin_session')} or self._actor_allowed(session_id, read=True)]}
+        runs = []
+        for ledger in self._all_runs():
+            if session_id not in {ledger['origin'].get('session_id'), ledger['origin'].get('stream_origin_session')} and not self._actor_allowed(session_id, read=True):
+                continue
+            try:
+                runs.append(project(ledger))
+            except (UserError, OSError, ValueError, KeyError, TypeError):
+                # One unreadable run never hides the others; the dashboard names it.
+                runs.append({'run_id': ledger.get('run_id', ''), 'unreadable': 'could not be read'})
+        return {'runs': runs}
 
     def _run_failures(self, ledger, data):
         """The run's failure records (ledger errors, join and digest failures), each once, with retry state."""
@@ -2183,13 +2215,19 @@ class DiscoveryIntegration:
         proposals = []
         today = self.utcnow().astimezone(ZoneInfo(result['timezone'] or self.rt.settings.timezone)).date().isoformat()
         for frozen in result['proposals']:
-            state = data['proposals'][frozen['proposal_id']]['state']
+            # A proposal record missing from the ledger reads as pending for display;
+            # the approval path itself still refuses an unknown binding.
+            state = data['proposals'].get(frozen['proposal_id'], {}).get('state') or 'pending'
             item = {**copy.deepcopy(frozen), 'state': state, 'expired': frozen['expires'] < today}
             if state in {'approved', 'complete'}:
                 plan_path, _ = self.conversion._paths(result['run_id'], frozen['unit_id'])
                 plan = read_json(plan_path, {})
                 receipt = receipts.get(frozen['unit_id'], {})
-                fm = tf.split_text(plan['postimage'], rt=True)[0] if plan else {}
+                try:
+                    fm = tf.split_text(plan['postimage'], rt=True)[0] if plan else {}
+                except Exception:
+                    fm = {}
+                    item['plan_unreadable'] = 'The saved plan for this proposal could not be read'
                 item['result'] = {'task_id': receipt.get('task_id', plan.get('task_id')),
                                   'title': fm.get('title', frozen['title']),
                                   'operation': 'created' if plan.get('request', {}).get('choice') == 'create' else 'updated',

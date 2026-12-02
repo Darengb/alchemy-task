@@ -90,6 +90,10 @@ PRIMARY_UNREADABLE_LIMIT = 2
 PRIMARY_UNREADABLE_MESSAGE = ('research workers cannot read the primary sources; the collected items lack their conversation '
                               'text. Stop, fix collection, then start a fresh run.')
 PRIMARY_UNREADABLE_REASON = 'its saved conversation could not be read'
+# Plain words for an item whose research could not be started (the others still run).
+LAUNCH_FAILED_REASON = 'research could not be started for this item'
+# One candidate's launch preparation failing this way fails only that candidate.
+LAUNCH_ITEM_ERRORS = (UserError, KeyError, ValueError, TypeError, AttributeError, IndexError)
 # Research time box: once research has been going this long (from the first
 # launch), the run finishes now: no new launches, unlaunched items deferred.
 RESEARCH_TIME_BOX_SECONDS = 50 * 60
@@ -502,10 +506,35 @@ class DiscoveryRunner:
             if route.get(key): request[key] = route[key]
         return request
 
+    def _launch_failed(self, run_id, cid, attempt, exc):
+        """Record that one candidate's research could not be started, so it is never relaunched in this run.
+
+        A reserved attempt is fenced (no child was launched for it); join reports the item as failed."""
+        if attempt is not None:
+            try:
+                self.store.fence_attempt(run_id, attempt['token'], reason='launch_unknown',
+                                         cancellation={'accepted': False, 'outcome': 'not_launched', 'diagnostic': str(exc)[:300]})
+            except UserError:
+                pass
+        with self._state(run_id) as state:
+            failed = dict(state.get('launch_failed') or {})
+            failed[cid] = {'reason': LAUNCH_FAILED_REASON, 'diagnostic': str(exc)[:300]}
+            state['launch_failed'] = failed
+
+    def _launch_failures(self, run):
+        try:
+            state = read_json(self.store.run_dir(run) / 'supervisor.json', {}) or {}
+            return dict(state.get('launch_failed') or {})
+        except (OSError, ValueError, TypeError):
+            return {}
+
     def _eligible(self, run):
         ledger = self.store.get_run(run)
+        failed = self._launch_failures(run)
         first, retry = [], []
         for c in ledger['candidates']:
+            if c['candidate_id'] in failed:
+                continue  # could not be started in this run; join reports it
             if c.get('parent_candidate_id') or (c['prefilter_disposition'] == 'excluded' or c.get('research_selection') == 'pilot_skipped') or c.get('decomposition_state') == 'complete':
                 continue
             attempts = sorted((a for a in ledger['attempts'].values() if a['candidate_id'] == c['candidate_id']), key=lambda a: a['ordinal'])
@@ -878,15 +907,18 @@ class DiscoveryRunner:
                     finishing = True  # time box reached during this call: no further launches
                 while not finishing and self.clock.monotonic() < admit_until and run_id not in self._model_holds and len(active) + len(orphans) < policy.slots and eligible:
                     cid = eligible.pop(0)
+                    a = None
                     try:
                         a = self.store.reserve_attempt(run_id, cid, owner_session=session_id, daily_limit=ledger['config'].get('research_cap', policy.daily_limit))
-                    except UserError as exc:
-                        if 'daily research budget deferred' in str(exc):
+                        request = self._bootstrap(run_id, a)
+                    except LAUNCH_ITEM_ERRORS as exc:
+                        if a is None and isinstance(exc, UserError) and 'daily research budget deferred' in str(exc):
                             # Only a NEW unit is deferred. Queued retries/repairs
                             # already hold their unit and still run (plan 3.3).
                             deferred.append(cid); continue
-                        raise
-                    request = self._bootstrap(run_id, a)
+                        # This one item cannot start: it fails alone and the others still launch.
+                        self._launch_failed(run_id, cid, a, exc)
+                        continue
                     if started_at is None:
                         started_at = self.clock.time()
                         with self._state(run_id) as state:
@@ -973,11 +1005,13 @@ class DiscoveryRunner:
         payloads = [{'token': a['token'], 'candidate_id': a['candidate_id'], 'resource': a['payload'].get('resource'),
                      'revision': a['payload'].get('payload_sha256'), 'payload_sha256': a['payload'].get('payload_sha256'),
                      'total_bytes': a['payload'].get('total_bytes')} for a in waiting_attempts]
-        unknowns = [a['candidate_id'] for a in attempts if a['fenced'] and not a['terminal'] and a['token'] not in settling]
+        launch_failed = self._launch_failures(run_id)
+        unknowns = [a['candidate_id'] for a in attempts if a['fenced'] and not a['terminal'] and a['token'] not in settling
+                    and a['candidate_id'] not in launch_failed]
         queued = self._eligible(run_id)
         waiting = [c for c in queued if c not in all_deferred]
         accepted = sum(1 for c in ledger['candidates'] if not c.get('parent_candidate_id') and self.store.accepted_bundle(run_id, c['candidate_id']))
-        exhausted = {a['candidate_id'] for a in attempts if a['state'] == 'exhausted'}
+        exhausted = {a['candidate_id'] for a in attempts if a['state'] == 'exhausted'} | set(launch_failed)
         repairing = sum(1 for a in live if a['ordinal'] > 1) + sum(1 for c in waiting if any(a['candidate_id'] == c for a in attempts))
         counts = {'accepted': accepted, 'running': len(live) + len(settling), 'queued': len(waiting), 'repairing': repairing,
                   'awaiting_parent': len(awaiting), 'failed': len(exhausted), 'unknown': len(unknowns), 'deferred': len(all_deferred)}
@@ -1040,12 +1074,19 @@ class DiscoveryRunner:
             return self.store.reject_attempt(run_id, token, reason=assessment['reason'], retryable=assessment.get('retryable') is True, semantic=True)
         payload = read_json(self.store.run_dir(run_id) / 'spool' / (token + '.json'))
         others = {c['candidate_id']: c['source_ids'] for c in ledger['candidates'] if not c.get('parent_candidate_id') and c['candidate_id'] != a['candidate_id'] and c['prefilter_disposition'] == 'research' and c.get('research_selection') != 'pilot_skipped'}
+        dropped = []
         try:
-            validate_bundle(payload, a['candidate_id'], self.store.get_candidate(run_id, a['candidate_id'])['source_ids'], other_sources=others, action_registry=ledger['action_registry'].get(a['candidate_id']))
+            validate_bundle(payload, a['candidate_id'], self.store.get_candidate(run_id, a['candidate_id'])['source_ids'], other_sources=others, action_registry=ledger['action_registry'].get(a['candidate_id']), dropped=dropped)
         except UserError as exc:
             self.store.reject_attempt(run_id, token, reason=str(exc)[:500], retryable=True)
             return {'rejected': True, 'reason': str(exc)[:500], 'fresh_attempt_remaining': a['ordinal'] < 2}
-        return self.store.accept_attempt(run_id, token, payload_sha256=payload_sha256, assessment=assessment, reader=_reader(session_id))
+        result = self.store.accept_attempt(run_id, token, payload_sha256=payload_sha256, assessment=assessment, reader=_reader(session_id))
+        if dropped:
+            # The conversation's other actions were accepted; each dropped one is reported by join.
+            with self._state(run_id) as state:
+                state.setdefault('dropped_workstreams', {})[a['candidate_id']] = dropped
+            result = {**result, 'dropped_workstreams': dropped}
+        return result
 
     def actions(self, run_id, cid, anchors, *, session_id=''):
         self._parent(run_id, session_id)
@@ -1075,6 +1116,8 @@ class DiscoveryRunner:
             reconciliations = state['reconciliations']
             budget_deferred = set(state.get('budget_deferred', []))
             time_deferred = set(state.get('time_deferred', []))
+            launch_failed = dict(state.get('launch_failed') or {})
+            dropped = dict(state.get('dropped_workstreams') or {})
         pending, failures, accepted, deferred = [], [], [], []
         for c in ledger['candidates']:
             cid = c['candidate_id']
@@ -1089,8 +1132,15 @@ class DiscoveryRunner:
                     else:
                         pending.append({'candidate_id': cid, 'reason': 'cross-cohort semantic reconciliation required or ambiguous'})
                 else: accepted.append(cid)
+                # Workstreams left out of an accepted split (each broke an identity rule): named, never silent.
+                for w in dropped.get(cid) or []:
+                    if isinstance(w, dict):
+                        failures.append({'title': str(w.get('title') or c['title']), 'reason': str(w.get('reason') or ''),
+                                         'source_candidate_id': cid})
             elif attempts and attempts[-1]['state'] == 'exhausted':
                 failures.append({'candidate_id': cid, 'title': c['title'], 'reason': attempts[-1].get('rejection', {}).get('reason', 'exhausted')})
+            elif cid in launch_failed and not (attempts and not attempts[-1]['terminal'] and not attempts[-1]['fenced']):
+                failures.append({'candidate_id': cid, 'title': c['title'], 'reason': launch_failed[cid].get('reason') or LAUNCH_FAILED_REASON})
             elif not attempts and cid in budget_deferred:
                 # Never started because the daily cap was reached: a distinct
                 # state, not success or failure (adaptation-plan 1.7). The

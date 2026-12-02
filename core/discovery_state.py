@@ -623,10 +623,13 @@ class DiscoveryStore:
                 for c in survivors: c['research_selection'] = 'selected' if c['candidate_id'] in selected else 'pilot_skipped'
                 self._put_resource_locked(run_id, ledger, 'pilot-selection', {'mode': ledger['config']['mode'], 'limit': ledger['config']['pilot_limit'], 'selected': selected, 'pilot_skipped': skipped})
             index = [{key: x[key] for key in ('candidate_id', 'title', 'source_ids', 'prefilter_disposition')} for x in ledger['candidates']]
-            chunks, current = [], []
+            chunks, current, oversized = [], [], []
             for item in index:
                 if len(_json_bytes([item])) > MAX_INDEX_BYTES:
-                    raise UserError('individual candidate index exceeds shared byte limit; retain deferred')
+                    # One oversized candidate is withheld alone: it never enters the index,
+                    # is dropped from the run, and the digest names it.
+                    oversized.append(item['candidate_id'])
+                    continue
                 if current and (len(current) >= MAX_CANDIDATES or len(_json_bytes([*current, item])) > MAX_INDEX_BYTES):
                     chunks.append(current)
                     current = []
@@ -643,6 +646,10 @@ class DiscoveryStore:
                 raise UserError('frozen schema revision mismatch')
             self._put_resource_locked(run_id, ledger, 'rubric', rubric)
             self._publish_outcomes_locked(run_id, ledger)
+            for cid in oversized:
+                next(x for x in ledger['candidates'] if x['candidate_id'] == cid).update(research_selection='pilot_skipped')
+            if oversized:
+                self._put_resource_locked(run_id, ledger, 'index-withheld', [{'candidate_id': cid, 'reason': 'its index entry was too large to research'} for cid in oversized])
             for item in ledger['candidates']:
                 self._put_resource_locked(run_id, ledger, 'assignment-' + item['candidate_id'], {**item, 'config': ledger['config'], 'config_revision': ledger['config_revision'], 'index_revision': ledger['index_revision'], 'schema_revision': ledger['schema_revision']})
             self._save(run_id, ledger)
