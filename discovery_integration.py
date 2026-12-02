@@ -1024,9 +1024,15 @@ class DiscoveryIntegration:
         if envelope is None:
             receipt = SourceAdapter(self.store, config, read_page=self._collector_reader(run_id, config)).collect(ledger['stream'], **window, max_pages=max_pages, previous_receipt=prior if prior and prior.get('verification') == 'adapter_verified' else None, filters=filters, me=me)
         else:
+            # Missing window/account fields default to the saved ones; a different window is still refused.
+            envelope = {**{k: v for k, v in window.items() if k in ('start', 'end')}, 'account_key': config.get('account_key'), **envelope}
             if any(envelope.get(k) != v for k, v in window.items()):
                 raise UserError('attestation must use SAME saved source window')
-            receipt = collect_attested(self.store, ledger['stream'], config, envelope, filters=filters, me=me)
+            # Fail open but never silently: when nothing usable arrives after the reader failed (or a saved page
+            # could not be read), the digest says so and the unread window is read again next run.
+            empty_gap = ('the reader failed, so this window is read again next run'
+                         if envelope.get('path') or (prior and prior.get('status') == 'failed') else None)
+            receipt = collect_attested(self.store, ledger['stream'], config, envelope, filters=filters, me=me, empty_gap=empty_gap)
             receipt['status'] = 'partial'  # agent assertion never exhaustive
         receipt['source_key'] = source_key
         receipt['pass'] = (prior or {}).get('pass', 0) + 1
