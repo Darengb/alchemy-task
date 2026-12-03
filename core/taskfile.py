@@ -602,6 +602,50 @@ _SUBTASK_LINE = re.compile(r"^([-*+]\s+\[[ xX]\]\s+)(.+?)\s*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
+def _subtask_visible_lines(text):
+    visible, fence, hidden_until = [], '', ''
+    for line in text:
+        stripped = line.strip()
+        if hidden_until:
+            if (hidden_until == '-->' and '-->' in line) or stripped.startswith(hidden_until + ' '):
+                hidden_until = ''
+        elif match := _FENCE.match(line):
+            if not fence:
+                fence = match[1]
+            elif match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
+                fence = ''
+        elif not fence:
+            if MANAGED_START_RE.match(stripped):
+                hidden_until = stripped.split(':start', 1)[0] + ':end'
+                visible.append(line)  # section insertion must stay outside managed content
+                continue
+            if '<!--' in line and '-->' not in line.split('<!--', 1)[1]:
+                hidden_until = '-->'
+            elif not stripped.startswith('<!--') and not line.startswith(('    ', '\t')):
+                visible.append(stripped if stripped.startswith('## ') else line)
+                continue
+        visible.append('')
+    if fence or hidden_until:
+        raise TaskFormatError("Close the unfinished code block or comment before editing subtasks")
+    return visible
+
+
+def remaining_subtasks(body: str) -> list[str]:
+    """Return visible unchecked items without blocking checkpoints on malformed old lists."""
+    try:
+        lines = _subtask_visible_lines(body.split("\n"))
+    except TaskFormatError:
+        return []
+    pending = []
+    in_subtasks = False
+    for line in lines:
+        if line.startswith("## "):
+            in_subtasks = line.lower() == "## subtasks"
+        if in_subtasks and (item := _SUBTASK_LINE.fullmatch(line)) and "[ ]" in item[1]:
+            pending.append(item[2])
+    return pending
+
+
 def edit_subtasks(body: str, edits: list[dict]) -> tuple[str, list[str]]:
     """Edit top-level checkboxes under the explicit Subtasks heading, as one batch."""
     if not isinstance(edits, list) or not 1 <= len(edits) <= 50:
@@ -612,43 +656,17 @@ def edit_subtasks(body: str, edits: list[dict]) -> tuple[str, list[str]]:
             raise TaskFormatError("Each subtask title must be nonempty text on one line without comment markers")
         return value.strip()
 
-    def scan(text):
-        visible, fence, hidden_until = [], '', ''
-        for line in text:
-            stripped = line.strip()
-            if hidden_until:
-                if (hidden_until == '-->' and '-->' in line) or stripped.startswith(hidden_until + ' '):
-                    hidden_until = ''
-            elif match := _FENCE.match(line):
-                if not fence:
-                    fence = match[1]
-                elif match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
-                    fence = ''
-            elif not fence:
-                if MANAGED_START_RE.match(stripped):
-                    hidden_until = stripped.split(':start', 1)[0] + ':end'
-                    visible.append(line)  # section insertion must stay outside managed content
-                    continue
-                if '<!--' in line and '-->' not in line.split('<!--', 1)[1]:
-                    hidden_until = '-->'
-                elif not stripped.startswith('<!--') and not line.startswith(('    ', '\t')):
-                    visible.append(stripped if stripped.startswith('## ') else line)
-                    continue
-            visible.append('')
-        if fence or hidden_until:
-            raise TaskFormatError("Close the unfinished code block or comment before editing subtasks")
-        return visible
 
     notes = []
     for edit in edits:
-        if not isinstance(edit, dict) or edit.get('op') not in ('add', 'remove', 'rename'):
-            raise TaskFormatError("Each subtask edit needs op: add, remove, or rename")
+        if not isinstance(edit, dict) or edit.get('op') not in ('add', 'remove', 'rename', 'check', 'uncheck'):
+            raise TaskFormatError("Each subtask edit needs op: add, remove, rename, check, or uncheck")
         op = edit['op']
         if set(edit) != ({'op', 'title', 'new_title'} if op == 'rename' else {'op', 'title'}):
             raise TaskFormatError("Each subtask edit needs a title; only rename also takes new_title")
         name = title(edit['title'])
         lines = body.split('\n')
-        visible = scan(lines)
+        visible = _subtask_visible_lines(lines)
         if sum(line.lower() == '## subtasks' for line in visible) > 1:
             raise TaskFormatError("Multiple Subtasks sections; clarify which list to edit")
         bounds = _section_bounds(visible, 'Subtasks')
@@ -676,6 +694,13 @@ def edit_subtasks(body: str, edits: list[dict]) -> tuple[str, list[str]]:
         elif op == 'remove':
             del lines[matches[0][0]]
             notes.append(f"Removed subtask {name!r}")
+        elif op in ('check', 'uncheck'):
+            i, m = matches[0]
+            checked = '[ ]' not in m[1]
+            if checked == (op == 'check'):
+                continue
+            lines[i] = re.sub(r'\[[ xX]\]', '[x]' if op == 'check' else '[ ]', lines[i], count=1)
+            notes.append(f"{'Checked' if op == 'check' else 'Unchecked'} subtask {name!r}")
         else:
             new = title(edit['new_title'])
             if new == name:

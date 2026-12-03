@@ -72,10 +72,10 @@ If they say no or ignore the offer, do not ask again about the same item.
 - Use `status: cancelled` when the user drops a task or says it is no longer needed. Pass the reason they gave, or `reason: "No longer needed."` if they didn't give one. For `waiting`, include what or whom the task is waiting on.
 - Reopening a done or cancelled task needs `reopen: true`, only when the user wants it reopened.
 - A user correction ("actually it's due Thursday") updates the existing task; never create a second one.
-- To add, remove or rename a subtask on an existing task, read its body with `task_find` first, then pass
-  `subtask_edits` to `task_update`. Each edit takes `op` (`add`, `remove`, or `rename`) and `title`.
-  Use the exact current checkbox text for `remove` and `rename`; `rename` also takes `new_title` and keeps
-  the checkbox checked if it was checked. If the title is ambiguous, ask which step the user means.
+- To edit subtasks outside a work checkpoint, read the task body first and pass `subtask_edits` to
+  `task_update`. Use `add`, `remove`, `rename`, `check`, or `uncheck` with `title`. Use the exact current
+  checkbox text for existing items. `rename` also takes `new_title` and preserves checked state. If the
+  title is ambiguous, ask which step the user means.
 - **Keep notes current instead of piling them up.** `notes_append` adds to the end; use it for new facts.
   When a decision replaces earlier notes (a new plan, approved copy, a corrected finding), read the task with
   `task_find` `include_body: true` and rewrite rather than append: `notes` replaces the whole Notes section,
@@ -95,6 +95,11 @@ If they say no or ignore the offer, do not ask again about the same item.
 - Call `task_checkpoint` when the work is finished (`done`, with `evidence` of what you checked), when you
   need the user (`waiting_user`), when it waits on someone else (`waiting_other`), when it is blocked, or
   before stopping partway (`in_progress`). Do not wait to be asked.
+- Subtasks are the agent’s progress tracker. When a step is finished or the user asks for a progress
+  update, checkpoint its exact title in `subtasks_done`. Keep remaining work in Subtasks, not Notes or Plan.
+  Use `subtask_edits` in the same checkpoint to add, remove, rename or uncheck steps as plans change. Edits
+  run before `subtasks_done`, so use the resulting titles. On close, tick only steps actually finished. The
+  reply names items left open; they do not block closure and need no justification.
 - `done` and `next_step` are concrete: "Drafted the intro and three sections" rather than "made progress".
 
 ## Research

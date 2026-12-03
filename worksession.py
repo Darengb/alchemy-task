@@ -93,7 +93,8 @@ def start_work(rt: Runtime, ref: str, session_id: str) -> dict[str, Any]:
     fresh = tf.parse_file(doc.path, rt=False)
     research = rs.state(fresh.fm) or {}
     return {"task": store.summary(fresh, include_body=True), "resumed": resumed, "git": receipt,
-            "research": research.get("status") or "none", "linked_session": bool(session_id)}
+            "research": research.get("status") or "none", "linked_session": bool(session_id),
+            "remaining_subtasks": tf.remaining_subtasks(fresh.body)}
 
 
 # ------------------------------------------------------------------ checkpoint
@@ -101,6 +102,13 @@ def start_work(rt: Runtime, ref: str, session_id: str) -> dict[str, Any]:
 def write_checkpoint(rt: Runtime, ref: str, fields: dict[str, Any], *, automatic: bool = False,
                      session_id: str = "") -> dict[str, Any]:
     cp = ck.normalize(fields, automatic=automatic)
+    edits = [] if automatic else fields.get("subtask_edits")
+    completed = [] if automatic else fields.get("subtasks_done")
+    if edits is not None and not isinstance(edits, list):
+        raise ck.CheckpointError("subtask_edits must be a list")
+    if completed is not None and not isinstance(completed, list):
+        raise ck.CheckpointError("subtasks_done must be a list of exact titles")
+    edits = (edits or []) + [{"op": "check", "title": title} for title in (completed or [])]
     store = rt.store()
     doc = store.resolve(ref)
     ok, why = tf.writable(doc.fm)
@@ -111,10 +119,14 @@ def write_checkpoint(rt: Runtime, ref: str, fields: dict[str, Any], *, automatic
         doc = tf.parse_file(doc.path)
         if automatic and doc.is_closed:
             return {"skipped": "task already closed"}
+        body, subtask_changes = tf.edit_subtasks(doc.body, edits) if edits else (doc.body, [])
         block = ck.render(cp, day=today, automatic=automatic)
-        body = tf.upsert_block(doc.body, tf.CURRENT_STATE_START, tf.CURRENT_STATE_END, block, top=True)
+        body = tf.upsert_block(body, tf.CURRENT_STATE_START, tf.CURRENT_STATE_END, block, top=True)
         ck.apply_status(doc.fm, cp, today)
-        body = tf.append_log(body, ck.log_line(cp, automatic=automatic), today)
+        log = ck.log_line(cp, automatic=automatic)
+        if subtask_changes:
+            log += " Subtasks: " + "; ".join(subtask_changes) + "."
+        body = tf.append_log(body, log, today)
         tf.atomic_write(doc.path, tf.render(doc.fm, body, seq_offset=doc.seq_offset,
                                             keep_blank=doc.blank_keys).encode(), expect=doc.raw)
     receipt = rt.git().deliver([store.rel(doc.path)], f"task: {'auto ' if automatic else ''}checkpoint "
@@ -125,7 +137,8 @@ def write_checkpoint(rt: Runtime, ref: str, fields: dict[str, Any], *, automatic
         else:
             _update_link(rt, session_id, last_checkpoint=time.time())
     return {"task": store.summary(tf.parse_file(doc.path, rt=False)), "state": cp["state"], "git": receipt,
-            "automatic": automatic}
+            "automatic": automatic, "remaining_subtasks": tf.remaining_subtasks(body),
+            "subtask_changes": subtask_changes}
 
 
 # ------------------------------------------------------------------ safety net

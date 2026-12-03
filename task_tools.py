@@ -53,6 +53,12 @@ CREATE_SCHEMA = {
     },
 }
 
+_SUBTASK_EDITS = {"type": "array", "maxItems": 50, "minItems": 1,
+                "description": "Edit Subtasks in order. Read the task body first and use exact current titles. Rename preserves checked state.",
+                "items": {"type": "object", "required": ["op", "title"], "additionalProperties": False,
+                    "properties": {"op": {"type": "string", "enum": ["add", "remove", "rename", "check", "uncheck"]},
+                        "title": {"type": "string"}, "new_title": {"type": "string", "description": "Required only for rename."}}}}
+
 UPDATE_SCHEMA = {
     "name": "task_update",
     "description": (
@@ -95,11 +101,7 @@ UPDATE_SCHEMA = {
                     "properties": {"find": {"type": "string", "description": "Exact current text, appearing once in Notes."},
                         "replace": {"type": "string", "description": "New text; empty string deletes the passage."}}}},
             "plan": {"type": "string", "description": "Replace the whole Plan section with this Markdown."},
-            "subtask_edits": {"type": "array", "maxItems": 50, "minItems": 1,
-                "description": "Add, remove or rename checkboxes in Subtasks. Read the task body first and use exact current titles for remove/rename. Rename preserves checked state.",
-                "items": {"type": "object", "required": ["op", "title"], "additionalProperties": False,
-                    "properties": {"op": {"type": "string", "enum": ["add", "remove", "rename"]},
-                        "title": {"type": "string"}, "new_title": {"type": "string", "description": "Required only for rename."}}}},
+            "subtask_edits": _SUBTASK_EDITS,
             "log": {"type": "string", "description": "What changed and why, in one sentence (recommended)."},
         },
         "required": ["task"],
@@ -275,7 +277,7 @@ WORK_SCHEMA = {
     "description": (
         "Start or continue working on a task in this chat (the user says \"work on X\", \"continue X\", \"let's "
         "do X\"). Links this chat to the task, marks it in progress and returns everything needed to continue: "
-        "notes, research dossier, access plan and the current state with its next step. Then do the work. When it "
+        "notes, research dossier, access plan, remaining subtasks and the current state with its next step. Then do the work. When it "
         "is finished, needs the user, waits on someone or is blocked, call task_checkpoint."),
     "parameters": {"type": "object", "properties": {
         "task": {"type": "string", "description": "task_id (preferred), path or exact title."}}, "required": ["task"]},
@@ -286,13 +288,16 @@ CHECKPOINT_SCHEMA = {
     "description": (
         "Record where the work on a task stands. Call it when the work is finished, when you need the user, when "
         "it waits on someone else, when it is blocked, or before stopping partway. It rewrites the task's Current "
-        "state section, sets the status and logs the step. Marking done requires evidence of what you checked."),
+        "state section, sets the status and logs the step. Tick completed subtasks and revise the list here as you work. "
+        "Done requires evidence; remaining subtasks are listed but do not prevent closing."),
     "parameters": {"type": "object", "properties": {
         "task": {"type": "string", "description": "Optional: defaults to the task this chat is working on."},
         "state": {"type": "string", "enum": ["done", "waiting_user", "waiting_other", "blocked", "in_progress"]},
         "done": {"type": "string", "description": "What was done in this session, concretely."},
         "next_step": {"type": "string", "description": "The next concrete step (required unless done)."},
         "needs_from": {"type": "string", "description": "What is needed and from whom (for waiting or blocked)."},
+        "subtask_edits": _SUBTASK_EDITS,
+        "subtasks_done": {**_LIST, "maxItems": 50, "description": "Exact titles to check after subtask_edits."},
         "evidence": {"type": "string", "description": "Required for done: what you checked and how (readback, "
                                                       "link, test result)."}},
         "required": ["state", "done"]},
@@ -308,7 +313,10 @@ def task_work_start(args: dict[str, Any], session_id: str = "", **_: Any) -> str
     state = t.get("current_state")
     msg = (f"{'Continuing' if out['resumed'] else 'Starting'} \"{t['title']}\". "
            + (f"Current state: {state}" if state else "No checkpoint yet; read the notes and research below.")
-           + " Do the work now; checkpoint with task_checkpoint when it finishes, needs the user or is blocked.")
+           + " Do the work now; tick completed subtasks with task_checkpoint as you go. "
+           + "Checkpoint when work finishes, needs the user or is blocked.")
+    if out["remaining_subtasks"]:
+        msg += " Remaining subtasks: " + "; ".join(out["remaining_subtasks"])
     return _ok(**out, message=msg)
 
 
@@ -321,7 +329,8 @@ def task_checkpoint(args: dict[str, Any], session_id: str = "", **_: Any) -> str
     if not ref:
         return _fail("task", "Which task is this for? Pass task (this chat is not linked to a task; use "
                      "task_work_start to link it).")
-    fields = {k: args.get(k) for k in ("state", "done", "next_step", "needs_from", "evidence")}
+    fields = {k: args.get(k) for k in ("state", "done", "next_step", "needs_from", "evidence",
+                                     "subtask_edits", "subtasks_done")}
     try:
         out = worksession.write_checkpoint(rt, ref, fields, session_id=session_id or "")
     except CheckpointError as exc:
@@ -330,8 +339,11 @@ def task_checkpoint(args: dict[str, Any], session_id: str = "", **_: Any) -> str
         worksession._update_link(rt, session_id, task_id=out["task"]["task_id"], title=out["task"]["title"],
                                  started=time.time(), last_activity=time.time(),
                                  last_checkpoint=time.time())
-    return _ok(**out, message=f"Checkpoint saved: {out['task']['title']} is now {out['task']['status']}. "
-               + _git_note(out["git"]))
+    message = f"Checkpoint saved: {out['task']['title']} is now {out['task']['status']}. " + _git_note(out["git"])
+    if out["remaining_subtasks"]:
+        label = "Subtasks left open" if out["state"] == "done" else "Remaining subtasks"
+        message += f"\n{label}: " + "; ".join(out["remaining_subtasks"])
+    return _ok(**out, message=message)
 
 
 SETUP_SCHEMA = {
