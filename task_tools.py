@@ -554,7 +554,7 @@ def discovery_stream(args: dict[str, Any], session_id: str) -> str:
         s = dv._get(rt, args.get("name", ""))
         if not s.get("job_id"):
             return _fail("discovery", "This stream has no scheduled job yet. Finish its setup first.")
-        out = run_stream_now(rt, s)
+        out = run_stream_now(rt, s, session_id=session_id)
         return _ok(started=True, detail=str(out)[:300], message="Started; the digest arrives in its chat shortly.")
     return _fail("fix_call", "unknown action")
 
