@@ -107,6 +107,8 @@ If they say no or ignore the offer, do not ask again about the same item.
 - Every new task is researched in the background. The task's `research` field shows `pending`, `running`,
   `complete`, `failed` or `skipped`; `task_find` with `include_body: true` shows the dossier and access plan.
 - "Research it again" → `task_research` with the task. Never call it right after `task_create`.
+- If the user adds unanswered questions after research finishes, answer them in chat and save the answers
+  with sources via `notes_append`. Use `task_research` only if the user wants the full dossier researched again.
 - When a note says research finished, tell the user in a sentence. If access is missing, offer to set it up
   now or when they start the task; setting up access is not permission to do the task.
 
