@@ -1499,7 +1499,7 @@ class DiscoveryIntegration:
         """Someone else's action: not proposed, never written, listed quietly in run details."""
         record = {'run_id': run_id, 'unit_id': unit_id, 'kind': _attention.NOT_YOURS, 'targets': [],
                   'request': {'decision': 'not_yours', 'parent_decision': decision, 'reason': _attention.not_yours_text(research)},
-                  'title': research.get('title') or 'Research follow-up', 'user_role': 'none',
+                  'title': research.get('title') or 'Research follow-up', 'user_role': research.get('user_role') or 'none',
                   'next_action': 'Not proposed: research says someone else owns this and the user has no part in it. Continue with the next unit.'}
         atomic_json(path, record)
         return record
