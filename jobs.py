@@ -452,12 +452,12 @@ def request_run_now(rt, name: str) -> None:
     rt.ctx.state.set(precheck.RUN_REQUEST_STATE, requests)
 
 
-def run_stream_now(rt, stream, *, session_id: str = '') -> Any:
+def run_stream_now(rt, stream, *, session_id: str) -> Any:
     """Start the stream's job, binding its manual completion to the invoking chat."""
     guard_scheduling(rt.ctx)
     request_run_now(rt, stream['name'])
-    context = {'session_id': session_id} if session_id else {}
-    return rt.ctx.dispatch_tool('cronjob_manage', {'action': 'run', 'job_id': stream['job_id']}, **context)
+    return rt.ctx.dispatch_tool('cronjob_manage', {'action': 'run', 'job_id': stream['job_id']},
+                                session_id=session_id)
 
 
 def parse_job_id(result: Any) -> str:

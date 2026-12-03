@@ -550,6 +550,8 @@ def discovery_stream(args: dict[str, Any], session_id: str) -> str:
     if action == "remove":
         return _ok(**dv.remove_stream(rt, args.get("name", "")))
     if action == "run_now":
+        if not isinstance(session_id, str) or not session_id.strip():
+            return _fail("discovery", "I couldn't bind this run to the current chat. Use Run now in the Tasks dashboard.")
         from .jobs import run_stream_now
         s = dv._get(rt, args.get("name", ""))
         if not s.get("job_id"):

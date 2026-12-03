@@ -226,9 +226,19 @@ async def run_stream(request: Request, name: str):
             # From a dashboard request the host runs the job inline for minutes, so fire it off the request.
             _FIRED[stream_name] = time.time()
             try:
+                from gateway.session_context import scoped_session_key
+                from tools.approval_context import reset_current_session_key, set_current_session_key
                 from ..jobs import request_run_now
-                request_run_now(rt, stream_name)  # the stream job's wake check runs the agent only when asked
-                rt.ctx.dispatch_tool("cronjob_manage", {"action": "run", "job_id": job_id})
+
+                # The dashboard has no chat owner. An empty thread context alone
+                # can still fall back to Hermes's process-wide session key.
+                token = set_current_session_key('')
+                try:
+                    with scoped_session_key(''):
+                        request_run_now(rt, stream_name)
+                        rt.ctx.dispatch_tool("cronjob_manage", {"action": "run", "job_id": job_id})
+                finally:
+                    reset_current_session_key(token)
             except Exception:  # noqa: BLE001 - the run's own result posts to the stream's chat
                 pass
             finally:
