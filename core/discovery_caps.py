@@ -63,10 +63,10 @@ def item_noun(item_type: str, *, email: bool = False) -> str:
 
 def is_noop(workstream: Any) -> bool:
     """A workstream that proposes nothing: the matched task is already current, it is excluded,
-    or another person owns it and the user has no part in it (user_role 'none')."""
+    or the user has nothing to do yet (user_role 'none' or 'delegated')."""
     return isinstance(workstream, dict) and (workstream.get('existing_task_already_current') is True
                                               or workstream.get('disposition') in EXCLUDED_DISPOSITIONS
-                                              or workstream.get('user_role') == 'none')
+                                              or workstream.get('user_role') in ('none', 'delegated'))
 
 
 def priority_rank(workstream: Any) -> int:

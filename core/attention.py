@@ -41,8 +41,9 @@ def _user_text(reason, title):
 
 
 def user_has_no_part(research):
-    """True only when research explicitly set user_role 'none'. Older research without the field never hides."""
-    return isinstance(research, dict) and research.get('user_role') == 'none'
+    """True only when research explicitly set user_role 'none' or 'delegated' (the user's only step is to
+    accept someone else's work once it arrives; the delivery is proposed then). Older research without the field never hides."""
+    return isinstance(research, dict) and research.get('user_role') in ('none', 'delegated')
 
 
 def not_yours_text(research):
@@ -51,6 +52,9 @@ def not_yours_text(research):
     name = next((' '.join(str(o.get('name') or '').split()) for o in owners or []
                  if isinstance(o, dict) and o.get('role') == 'owner' and str(o.get('name') or '').strip()), '')
     name = re.sub(r'\s*\(.*$', '', name)[:80].rstrip(' ,;:')
+    if research.get('user_role') == 'delegated':
+        who = name or 'someone else'
+        return f'Delegated to {who}; you will get a task to review it when they send it.'
     return f'Owned by {name}; you have no part in it.' if name else 'Owned by someone else; you have no part in it.'
 
 

@@ -208,6 +208,33 @@ def test_someone_elses_action_is_not_proposed(settings, data_dir, tmp_path):
     assert [f["group"] for f in not_proposed] == [NOT_PROPOSED] and "Doug" in not_proposed[0]["text"]
 
 
+def test_delegated_review_is_not_proposed_but_blocked_own_work_is(settings, data_dir, tmp_path):
+    """Dragon example: Developer builds it and the user only QAs it on delivery (not proposed now);
+    the user's own launch email for the dragon is blocked work they can start early (proposed)."""
+    from alchemy_task import runtime
+    from alchemy_task.core.attention import NOT_PROPOSED, sort_failures
+    from alchemy_task.discovery_integration import DiscoveryIntegration
+    results = {}
+    for role in ("delegated", "doer"):
+        home = tmp_path / role
+        home.mkdir()
+        ctx = FakeCtx({"workspace_root": settings.workspace_root, "timezone": settings.timezone}, home)
+        rt = runtime.Runtime(ctx, settings, home)
+        ctx.state.set("streams", {"work": {"name": "work", "mode": "production", "areas": ["work"], "research_cap": 50,
+                                           "sources": [{"name": "Feed", "scope": ["board"], "method": "reader"}],
+                                           "deliver": "origin", "origin_session": "parent", "label": ""}})
+        store, run = _accepted_run(home, extra={"user_role": role, "owner_and_collaborators": [{"name": "Developer", "role": "owner"}]})
+        integration = DiscoveryIntegration(rt, profile_home=home / "profile")
+        for c in store.get_run(run)["candidates"]:
+            if c.get("parent_candidate_id"):
+                integration.record_decision(run, c["candidate_id"], decision="propose", reason="New action.", session_id="parent")
+        results[role] = integration.finalize(run, session_id="parent")
+    attention, _, not_proposed = sort_failures(results["delegated"]["failures"])
+    assert results["delegated"]["items"] == [] and attention == []
+    assert [f["group"] for f in not_proposed] == [NOT_PROPOSED] and "Developer" in not_proposed[0]["text"]
+    assert len(results["doer"]["items"]) == 1
+
+
 def test_resolved_runs_leave_the_discovery_list(settings, data_dir, tmp_path):
     """The badge counts pending proposals from the saved summaries; once every item of a run is
     resolved, the run drops out of the default Discovery list."""

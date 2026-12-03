@@ -19,7 +19,7 @@ RESEARCH_KEYS = {
     "represented_candidate_ids",
 }
 OPTIONAL_RESEARCH_KEYS = {"priority", "existing_task_already_current", "digest_current_state", "digest_next_action", "digest_addition", "recommended_task_path", "subtasks", "suggested_due", "user_role"}
-USER_ROLES = ("doer", "approver", "waiting_on", "none")
+USER_ROLES = ("doer", "approver", "waiting_on", "delegated", "none")
 MAX_SUBTASKS, SUBTASK_CHARS = 8, 140
 CONFIDENCES = {"high", "medium", "low"}
 DIGEST_FIELD_CHARS = 300
