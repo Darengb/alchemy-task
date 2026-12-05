@@ -328,9 +328,13 @@ def _start_sweep(rt: Any) -> str:
     if state != "enabled":
         return state
 
+    from . import detached_run
+    if detached_run.process_chat_route():
+        return "unknown"  # a run started here would be tied to the chat that started this server; the sweep's schedule runs it
+
     def fire() -> None:
         try:
-            rt.ctx.dispatch_tool("cronjob_manage", {"action": "run", "job_id": job_id})
+            detached_run.run_job(rt, job_id)
         except Exception:  # noqa: BLE001 - the task stays queued; the scheduled sweep picks it up
             pass
 

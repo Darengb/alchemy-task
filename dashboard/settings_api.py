@@ -20,6 +20,7 @@ FREQUENCIES = ("daily", "weekdays", "hourly", "every 2 hours", "every 3 hours", 
 # left unfinished (it resumes on the next run) goes quiet and stops showing as running.
 ACTIVE_SECONDS = 15 * 60
 _FIRED: dict[str, float] = {}  # stream -> time a dashboard Run now started and has not returned yet
+RUN_ANSWER_WAIT = 1.5  # seconds Run now waits to learn whether Hermes tied the run to a chat
 
 
 def _iso(ts: float) -> str:
@@ -219,31 +220,38 @@ async def run_stream(request: Request, name: str):
             raise UIError("invalid_request", "This stream's scheduled job is missing. Ask Hermes in chat to repair the stream.")
         job_id = stream["job_id"]
 
+        import threading
         import time
+        from . import detached_run
+        from ..jobs import request_run_now
         stream_name = stream["name"]
+        request_run_now(rt, stream_name)  # the stream job's wake check runs the agent only when asked
+        if detached_run.process_chat_route():
+            # This server was started from inside a chat session, so a run started here would be tied to
+            # that chat. The request is saved; the stream's own schedule check starts the run.
+            return {"ok": True, "queued": True,
+                    "message": f"The {stream_name} discovery run is queued and starts within 30 minutes. This "
+                               "Hermes server was started from a chat session; restart it from a terminal or its "
+                               "service to start runs at once."}
+        answered = threading.Event()
+        outcome: dict[str, Any] = {}
 
         def fire() -> None:
             # From a dashboard request the host runs the job inline for minutes, so fire it off the request.
             _FIRED[stream_name] = time.time()
             try:
-                from gateway.session_context import scoped_session_key
-                from tools.approval_context import reset_current_session_key, set_current_session_key
-                from ..jobs import request_run_now
-
-                # The dashboard has no chat owner. An empty thread context alone
-                # can still fall back to Hermes's process-wide session key.
-                token = set_current_session_key('')
-                try:
-                    with scoped_session_key(''):
-                        request_run_now(rt, stream_name)
-                        rt.ctx.dispatch_tool("cronjob_manage", {"action": "run", "job_id": job_id})
-                finally:
-                    reset_current_session_key(token)
+                outcome.update(detached_run.run_job(rt, job_id))
             except Exception:  # noqa: BLE001 - the run's own result posts to the stream's chat
                 pass
             finally:
                 _FIRED.pop(stream_name, None)
+                answered.set()
         _background(fire)
+        # A run Hermes tied to a chat answers at once; a run executing here answers when the job ends.
+        if answered.wait(RUN_ANSWER_WAIT) and outcome.get("state") == "leaked":
+            return {"ok": True, "message": f"The {stream_name} discovery run has started, but Hermes tied it to a "
+                                           "chat this page does not own. If a later restart waits on it, restart "
+                                           "Hermes from a terminal or its service."}
         return {"ok": True, "message": f"The {stream['name']} discovery run has started. Its digest will post to the "
                                        "stream's chat, and its proposals will appear here."}
     return await handle(request, run, set())
