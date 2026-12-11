@@ -126,6 +126,9 @@
   font: inherit;
   color: inherit;
 }
+.at-root button {
+  min-height: 0 !important;
+}
 .at-root :where(h1, h2, h3, p) {
   margin: 0;
 }
