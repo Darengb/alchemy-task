@@ -87,6 +87,9 @@
 .at-root.host-dashboard { border: 1px solid var(--at-line-soft); border-radius: var(--at-r-lg); }
 .at-root :where(*, *::before, *::after) { box-sizing: border-box; }
 .at-root :where(button, input, textarea) { font: inherit; color: inherit; }
+/* The Hermes Webapp gives every page button a 44px minimum height on touch screens. Our buttons size
+   themselves (and keep their own hit areas), so opt out; otherwise round checkboxes stretch into ovals. */
+.at-root button { min-height: 0 !important; }
 .at-root :where(h1, h2, h3, p) { margin: 0; }
 .at-root ::selection { background: rgba(80, 90, 255, .45); color: #fff; }
 .at-root.is-settings-only { height: auto; overflow: visible; min-height: 0; background: transparent; }
